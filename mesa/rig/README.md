@@ -93,9 +93,9 @@ guest; they need `vividus.library` (the vividus-virtualis repository).
 - **`atexit`** is wrapped: Mesa's clean-up handlers are kept and never run (see "What it
   found").
 - `ENV:MESA_RIG_NO_ERROR=1`: contexts without GL error checking (`KHR_no_error`).
-- `ENV:MESA_RIG_RGB8=1`: 32-bit colour buffers on any screen (presented through a readback
-  and `WritePixelArray`); glmark2's validation needs it on a 16-bit screen, whose RGB565
-  rounding exceeds its 1% tolerance.
+- `ENV:MESA_RIG_RGB8=1`: 32-bit colour buffers on any screen; on a 16-bit screen the host GPU
+  converts each frame into the screen's format when it is presented (a blit). glmark2's
+  validation needs it on a 16-bit screen, whose RGB565 rounding exceeds its 1% tolerance.
 
 ## Test programs
 

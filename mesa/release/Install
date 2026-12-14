@@ -1,0 +1,210 @@
+; Install script for Vividus-Mesa (AmigaOS 4 Installation Utility): a mesa.library with Mesa's
+; virgl driver, for OpenGL on the host's graphics card through QEMU's virtio-gpu and
+; vividus.library. Vividus-Mesa.guide has the rest.
+
+(set #app "Vividus-Mesa")
+(set @app-name "Vividus-Mesa")
+(set @default-dest "LIBS:")
+
+(if (= @user-level 0) (user 1))
+
+(set #rigver (getversion "Libs/mesa.library")) ; the one in this archive (version << 16 | revision)
+; Vividus's mesa.library builds are 1.90 to 1.x (kas1e's is far below 1.90; a 2.x is not ours)
+(set #rigmin 65626)
+(set #rigmax 131072)
+(set #backup "LIBS:mesa.library.kas1e")
+
+; Drops mesa.library from memory so the new file is used. Avail FLUSH does not
+; unload libraries on every system (on the QEMU AmigaOne it unloads nothing), so a
+; Vividus mesa.library 1.96 or newer is unloaded with libflush (RemLibrary, from
+; Vividus). Other mesa.library builds are left to Avail FLUSH: unloading them that
+; way is not known to be safe.
+(procedure P_FLUSH
+  (set #res (getversion "mesa.library" (resident)))
+  (if (and (and (>= #res 65632) (< #res #rigmax)) (exists "C:libflush"))
+    (run "C:libflush >NIL: mesa.library")
+    (run "C:Avail >NIL: FLUSH")
+  )
+)
+
+; the 32-bit setting of this mesa.library (Delete first: UnSetEnv leaves a saved copy)
+(procedure P_RGB8OFF
+  (run "C:Delete >NIL: ENVARC:MESA_RIG_RGB8 QUIET FORCE")
+  (run "C:UnSetEnv MESA_RIG_RGB8")
+)
+
+; LIBS:mesa.library's version (0 when there is none), and whether it is a Vividus build
+(set #cur 0)
+(if (exists "LIBS:mesa.library") (set #cur (getversion "LIBS:mesa.library")))
+(set #curviv (and (>= #cur #rigmin) (< #cur #rigmax)))
+
+(set #mode
+  (askchoice
+    (prompt "Vividus-Mesa: OpenGL on the host's graphics card through QEMU's virtio-gpu\n\n"
+            "Install: a mesa.library with Mesa's virgl driver. Your current "
+            "mesa.library is kept as " #backup ".\n\n"
+            "Go back: put the kept mesa.library back, or remove this one if "
+            "there was none before.\n\n"
+            "This mesa.library works only on QEMU with Vividus: on real hardware, "
+            "keep your own.")
+    (help @askchoice-help)
+    (choices "Install" "Go back")
+    (default 0)))
+
+; ---------------------------------------------------------------- go back
+(if (= #mode 1)
+  (
+    (if (exists #backup)
+      (
+        ; put the kept copy back (asking first if LIBS:mesa.library is not Vividus's)
+        (if (and (> #cur 0) (= #curviv 0))
+          (if (= 0 (askbool
+                (prompt "LIBS:mesa.library is not Vividus-Mesa's. Replace it with the "
+                        "kept copy (" #backup ") anyway?")
+                (help @askbool-help)
+                (choices "Replace it" "Stop")
+                (default 0)))
+            (exit (quiet))
+          )
+        )
+        (P_FLUSH)
+        (copyfiles
+          (prompt "Restoring the kept mesa.library")
+          (help @copyfiles-help)
+          (source #backup)
+          (dest "LIBS:")
+          (newname "mesa.library"))
+        (P_RGB8OFF)
+        (exit "The kept mesa.library is back in LIBS:."
+              (if (> (getversion "mesa.library" (resident)) 0)
+                "\n\nVividus-Mesa's mesa.library is still in memory: reboot before using OpenGL programs."
+                "")
+              (quiet))
+      )
+      (
+        ; no kept copy: this system had no other mesa.library before
+        (if (= #curviv 0)
+          (abort (cat "There is no kept mesa.library (" #backup "), and LIBS:mesa.library "
+                      "is not Vividus-Mesa's: there is nothing to go back to."))
+        )
+        (if (= 0 (askbool
+              (prompt "There is no kept mesa.library (" #backup "): this system had "
+                      "none before Vividus-Mesa.\n\n"
+                      "Remove Vividus-Mesa's mesa.library from LIBS:? OpenGL programs "
+                      "then do not start until a mesa.library is installed again.")
+              (help @askbool-help)
+              (choices "Remove it" "Stop")
+              (default 0)))
+          (exit (quiet))
+        )
+        (P_FLUSH)
+        (delete "LIBS:mesa.library" (optional "force"))
+        (P_RGB8OFF)
+        (exit "Vividus-Mesa's mesa.library is removed from LIBS:."
+              (if (> (getversion "mesa.library" (resident)) 0)
+                "\n\nIt is still in memory: reboot before starting OpenGL programs."
+                "")
+              (quiet))
+      )
+    )
+  )
+)
+
+; ---------------------------------------------------------------- install
+; vividus.library (Vividus.lha): from the Kickstart or LIBS:
+(set #viv (getversion "vividus.library" (resident)))
+(if (and (= #viv 0) (exists "LIBS:vividus.library")) (set #viv (getversion "LIBS:vividus.library")))
+(if (= #viv 0)
+  (if (= 0 (askbool
+        (prompt "vividus.library is missing. This mesa.library cannot draw "
+                "without it.\n\n"
+                "Install Vividus first (Vividus.lha, "
+                "https://github.com/orgin/vividus-virtualis/releases).\n\n"
+                "Install anyway?")
+        (help @askbool-help)
+        (choices "Install anyway" "Stop")
+        (default 0)))
+    (exit (quiet))
+  )
+)
+
+; the virtio-gpu with 3D: vividustest (from Vividus) answers 0 when it is there
+(if (and (> #viv 0) (exists "C:vividustest"))
+  (if (<> 0 (run "C:vividustest >NIL: caps"))
+    (if (= 0 (askbool
+          (prompt "vividustest found no virtio-gpu with 3D (virgl). With this "
+                  "mesa.library, OpenGL programs then fail.\n\n"
+                  "QEMU needs -device virtio-gpu-gl-pci and a display with "
+                  "OpenGL (Vividus.guide, \"QEMU's options\").\n\n"
+                  "Install anyway?")
+          (help @askbool-help)
+          (choices "Install anyway" "Stop")
+          (default 0)))
+      (exit (quiet))
+    )
+  )
+)
+
+(set #c4 (getversion "clib4.library" (resident)))
+(if (and (= #c4 0) (exists "LIBS:clib4.library")) (set #c4 (getversion "LIBS:clib4.library")))
+(if (< #c4 (+ (* 2 65536) 5))
+  (if (= 0 (askbool
+        (prompt "clib4.library 2.5 or newer is missing or too old. This "
+                "mesa.library cannot start without it.\n\n"
+                "Get it from OS4Depot (development/library/misc/clib4.lha) or "
+                "https://github.com/AmigaLabs/clib4/releases. If LIBS: has 2.5 or "
+                "newer already, an older one is in memory: reboot first.\n\n"
+                "Install anyway?")
+        (help @askbool-help)
+        (choices "Install anyway" "Stop")
+        (default 0)))
+    (exit (quiet))
+  )
+)
+
+; keep the current mesa.library, unless it is a Vividus one (any version) or a
+; copy was kept before
+(if (and (> #cur 0) (= #curviv 0))
+  (if (exists #backup)
+    (message "LIBS:mesa.library will be replaced. A kept copy exists "
+             "already (" #backup "); it is left as it is.")
+    (copyfiles
+      (prompt "Keeping your mesa.library as " #backup)
+      (help @copyfiles-help)
+      (source "LIBS:mesa.library")
+      (dest "LIBS:")
+      (newname "mesa.library.kas1e"))
+  )
+)
+
+; a mesa.library in memory is dropped first, so the new file is used
+(P_FLUSH)
+
+(copyfiles
+  (prompt "Copying mesa.library to LIBS:")
+  (help @copyfiles-help)
+  (source "Libs/mesa.library")
+  (dest "LIBS:")
+  (confirm "expert"))
+
+(if (askbool
+      (prompt "Draw in 32 bits on 16-bit screens?\n\n"
+              "Yes: OpenGL draws in 32 bits, and the host's graphics card "
+              "converts each frame for the screen (a little slower, better "
+              "colours).\n"
+              "No: OpenGL draws in the screen's 16 bits.")
+      (help @askbool-help)
+      (default 0))
+  (run "C:SetEnv SAVE MESA_RIG_RGB8 1")
+  (P_RGB8OFF)
+)
+
+(exit "Installed.\n\n"
+      "Check it in a Shell, in this archive's Vividus-Mesa drawer: Tests/vgltri "
+      "ends with PASSED. Then start any program written for mesa.library.\n\n"
+      "To go back, run Install again and choose \"Go back\"."
+      (if (and (> (getversion "mesa.library" (resident)) 0)
+               (<> (getversion "mesa.library" (resident)) #rigver))
+        "\n\nAnother mesa.library is still in memory: reboot before using OpenGL programs."
+        "")
+      (quiet))

@@ -1,0 +1,250 @@
+@database Vividus-Mesa.guide
+@$VER: Vividus-Mesa.guide 1.0 (14.12.2026)
+@author "the Vividus virtualis authors"
+@(c) "MIT licence; Mesa and clib4 under their own licences"
+
+@node Main "Vividus-Mesa"
+
+                            @{b}Vividus-Mesa 1.0@{ub}
+
+   OpenGL for AmigaOS 4 running in QEMU, drawn by the host computer's
+   graphics card: a mesa.library with Mesa's virgl driver, on top of
+   Vividus and QEMU's virtio-gpu.
+
+   @{" What it is             " link About}
+   @{" What you need          " link Requirements}
+   @{" Installing             " link Install}
+   @{" Checking it            " link Check}
+   @{" Settings               " link Settings}
+   @{" The shader cache       " link Cache}
+   @{" Known limits           " link Limits}
+   @{" When something is off  " link Trouble}
+   @{" Going back             " link Restore}
+   @{" Licences and source    " link Licence}
+   @{" History                " link History}
+
+@endnode
+
+@node About "What it is"
+
+@{b}What it is@{ub}
+
+This mesa.library is Mesa 26.1.5 with only one driver: virgl, which sends
+OpenGL to the host through QEMU's virtio-gpu. The host's OpenGL and
+graphics card draw, and the frames come back into AmigaOS windows and
+screens.
+
+  GL program -> mesa.library (Mesa's virgl driver) -> vividus.library
+    -> QEMU's virtio-gpu -> virglrenderer -> the host's OpenGL
+
+It has the interface of kas1e's mesa.library, so programs built for his
+library run on it unchanged: glmark2, FixedGL, the Shadertoy examples,
+games written for mesa.library.
+
+It replaces your mesa.library while it is installed; Install keeps the
+earlier one, and @{" Going back " link Restore} restores it. kas1e's
+mesa.library is for real graphics cards (Radeon); this one works only on
+QEMU with Vividus. It is a test build of the virgl pieces in vividus-mesa,
+which are meant to go into a mesa.library.
+
+@endnode
+
+@node Requirements "What you need"
+
+@{b}What you need@{ub}
+
+  - AmigaOS 4.1 Final Edition in QEMU, with the virtio-gpu with 3D:
+    -device virtio-gpu-gl-pci and a display with OpenGL. Vividus.guide
+    ("QEMU's options") has the details: with vividus.chip as the
+    graphics card, or with the sm501 as the display and the virtio-gpu
+    for OpenGL only.
+  - @{b}Vividus@{ub} (Vividus.lha): vividus.library, in the Kickstart or in
+    LIBS:, and the Shell tools vividustest and libflush.
+    github.com/orgin/vividus-virtualis/releases
+  - @{b}clib4.library@{ub} 2.5 or newer in LIBS: (OS4Depot
+    development/library/misc/clib4.lha, or
+    github.com/AmigaLabs/clib4/releases).
+
+The OpenGL level is what the host's OpenGL offers: desktop OpenGL in core
+and compatibility contexts, and OpenGL ES 2 and 3. On macOS hosts QEMU
+offers at most OpenGL 4.1, so programs that need more do not run there.
+
+@endnode
+
+@node Install "Installing"
+
+@{b}Installing@{ub}
+
+Double-click Install and choose "Install". It:
+
+  - checks that vividus.library is there, and that vividustest finds the
+    virtio-gpu with 3D;
+  - checks for clib4.library 2.5 or newer;
+  - keeps your mesa.library as LIBS:mesa.library.kas1e (once: an existing
+    kept copy is never overwritten);
+  - unloads the mesa.library in memory and copies this one to LIBS:;
+  - asks whether OpenGL should draw in 32 bits on 16-bit screens
+    (MESA_RIG_RGB8, see @{" Settings " link Settings}).
+
+If an older mesa.library was in memory and could not be unloaded, it
+says so: reboot before using OpenGL programs.
+
+@endnode
+
+@node Check "Checking it"
+
+@{b}Checking it@{ub}
+
+The Tests drawer has three Shell programs, written for mesa.library. Run
+them in a Shell in the Vividus-Mesa drawer:
+
+  Tests/vgltri    an OpenGL ES triangle, checked pixel by pixel, then
+                  frames presented in a window; ends with PASSED
+  Tests/vgltex    the byte order of textures, indices, vertex formats
+                  and buffer updates, and a desktop OpenGL context;
+                  ends with PASSED
+  Tests/vglread   clears to known colours and prints what glReadPixels
+                  reads back
+
+Then any program written for mesa.library. glmark2 --validate checks
+the pictures of its scenes; on a 16-bit screen it needs MESA_RIG_RGB8=1,
+because its tolerance is smaller than RGB565's rounding.
+
+Vividus's own checks: vividusprobe, and vividustest tri (Vividus.guide,
+"Checking it").
+
+@endnode
+
+@node Settings "Settings"
+
+@{b}Settings@{ub}
+
+Environment variables; SetEnv SAVE keeps one for good. To remove a saved
+one: first Delete ENVARC:<name>, then UnSetEnv <name>.
+
+  MESA_RIG_RGB8=1      32-bit colour buffers on any screen. On a 16-bit
+                       screen, the host's graphics card converts each
+                       frame when it is shown: better colours, a little
+                       slower. Install asks about it.
+  MESA_RIG_NO_ERROR=1  contexts without OpenGL error checking
+                       (KHR_no_error).
+  MESA_RIG_STATS=1     every 2 seconds, counters per frame in the debug
+                       buffer (DumpDebugBuffer): frame rate, draws,
+                       conversions, waits, readbacks, time in the library.
+                       Read every 2 seconds, so it can be switched on while
+                       a program runs.
+
+The shader cache has settings of its own (@{" The shader cache " link Cache}),
+and vividus.library has its own (Vividus.guide, "Settings").
+
+@endnode
+
+@node Cache "The shader cache"
+
+@{b}The shader cache@{ub}
+
+Compiled shaders are kept in a drawer "mesa_shader_cache" next to each
+program, so the second start of a program is quicker. Delete that drawer
+whenever you like.
+
+  MESA_SHADER_CACHE_DIR       another place for it, for example RAM:
+  MESA_SHADER_CACHE_DISABLE   1 switches it off
+  MESA_SHADER_CACHE_MAX_SIZE  its size limit, as in Mesa
+
+The cache's key includes the library's build, so another mesa.library
+never reuses old entries.
+
+@endnode
+
+@node Limits "Known limits"
+
+@{b}Known limits@{ub}
+
+  - No multisampling yet: a program that asks for it (SDL's
+    SDL_GL_MULTISAMPLESAMPLES, for example) gets a window without it.
+  - At most 8 bits per colour; a program that asks for more gets 8.
+  - On 16-bit screens OpenGL draws in 16 bits unless MESA_RIG_RGB8 is 1.
+  - 24-bit screens: the library draws in 32 bits and converts each frame
+    with the CPU. Some programs (the Shadertoy examples, SDL) check the
+    screen themselves and give up on 24-bit screens.
+  - No sharing of textures or buffers between programs.
+  - SDL3 calls glFinish before every swap, which waits for the host each
+    frame: SDL3 games run slower than they could.
+  - Only on QEMU with Vividus. On real graphics cards, use kas1e's
+    mesa.library.
+
+@endnode
+
+@node Trouble "When something is off"
+
+@{b}When something is off@{ub}
+
+An OpenGL program fails at once
+  Check Vividus first: vividusprobe, and vividustest tri. Without the
+  virtio-gpu with 3D in QEMU, this mesa.library cannot draw.
+
+QEMU prints "Unable to create OpenGL context" or "virgl could not be
+initialized"
+  QEMU has no window with OpenGL for virgl (Vividus.guide, "When
+  something is off").
+
+For a report: what the program printed, vividusprobe's output, the
+[vividus.library] lines of DumpDebugBuffer (with ENV:Vividus/Debug set
+to 1), and what QEMU printed: github.com/orgin/vividus-mesa/issues
+
+@endnode
+
+@node Restore "Going back"
+
+@{b}Going back@{ub}
+
+Double-click Install and choose "Go back":
+
+  - If Install kept your earlier mesa.library (LIBS:mesa.library.kas1e),
+    it puts that one back as LIBS:mesa.library. If LIBS:mesa.library is
+    not Vividus-Mesa's by then, it asks first.
+  - If there was no mesa.library before, it offers to remove Vividus-Mesa's
+    from LIBS:. OpenGL programs then do not start until a mesa.library is
+    installed again.
+
+It also removes the 32-bit setting (MESA_RIG_RGB8). If this mesa.library
+is still in memory afterwards, reboot before using OpenGL programs.
+
+Vividus itself stays installed; its own Install removes it.
+
+@endnode
+
+@node Licence "Licences and source"
+
+@{b}Licences and source@{ub}
+
+The Vividus parts (the virgl winsys for AmigaOS, the patches to Mesa, the
+AmigaOS frontend and library code, and the test programs) are
+MIT-licensed: the file LICENSE.
+
+mesa.library contains Mesa and is linked with clib4, which brings its
+maths library and zlib. The programs in Tests are linked with kas1e's
+mesa.library SDK, as every program for mesa.library is. The Licences
+drawer has the licence texts:
+
+  Mesa.txt       Mesa 26.1.5: mostly MIT, some parts under other
+                 permissive licences; the file says which, and has
+                 their texts
+  clib4.txt      clib4 (BSD 3-Clause)
+  OpenLibm.txt   the maths library inside clib4
+  zlib.txt       zlib
+
+Source: github.com/orgin/vividus-mesa (mesa/rig/build_rig.sh builds this
+mesa.library); Mesa: mesa3d.org
+
+@endnode
+
+@node History "History"
+
+@{b}History@{ub}
+
+1.0 (14.12.2026)
+  The first public release: mesa.library 1.104 (Mesa 26.1.5 with virgl),
+  for vividus.library 1.32.
+
+@endnode
