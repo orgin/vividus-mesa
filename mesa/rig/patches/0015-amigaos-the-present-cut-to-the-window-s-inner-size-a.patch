@@ -1,0 +1,48 @@
+From f0bc317e2a287951c53a4104181bff0a27e0db5f Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:16:15 +0100
+Subject: [PATCH 15/18] amigaos: the present cut to the window's inner size as
+ it is now
+
+After a window shrank, the frame drawn just before still had the old size and
+was presented whole at the border offset, over the new bottom and right
+borders, which Intuition had already redrawn and does not draw again (a strip
+of old picture that stays). The present now takes only the part that fits in
+the window's inner area at the moment of the present (one sub-box for
+flush_frontbuffer; the winsys presents only that box).
+---
+ src/gallium/frontends/amigaos/amigaos_mesa.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.c b/src/gallium/frontends/amigaos/amigaos_mesa.c
+index ecda46c..394b71f 100644
+--- a/src/gallium/frontends/amigaos/amigaos_mesa.c
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.c
+@@ -341,8 +341,23 @@ present(struct st_context *st, MesaDrawable d, struct pipe_resource *tex)
+          tex = d->present_tex;
+       }
+    }
++   /* Only what fits in the window's inner area as it is now. The frame drawn just before the
++    * window shrank still has the old size: copied whole, it covered the new bottom and right
++    * borders, which Intuition had already redrawn and does not draw again (a strip of old
++    * picture over the border until something else redraws it). */
++   struct pipe_box box;
++   unsigned nboxes = 0;
++   if (d->window) {
++      unsigned w, h;
++      drawable_size(d, &w, &h);
++      if (w < tex->width0 || h < tex->height0) {
++         box = (struct pipe_box){ .width = w < tex->width0 ? w : tex->width0,
++                                  .height = h < tex->height0 ? h : tex->height0, .depth = 1 };
++         nboxes = 1;
++      }
++   }
+    fscreen->screen->flush_frontbuffer(fscreen->screen, st->pipe, tex, 0, 0,
+-                                      &d->handle, 0, NULL);
++                                      &d->handle, nboxes, nboxes ? &box : NULL);
+ }
+ 
+ static bool
+-- 
+2.53.0
+

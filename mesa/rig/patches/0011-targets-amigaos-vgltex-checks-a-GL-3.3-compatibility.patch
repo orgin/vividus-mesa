@@ -1,0 +1,104 @@
+From 73ffaac8e5f1769f0bdf01a136ac2dab0053aa65 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:56:58 +0100
+Subject: [PATCH 11/18] targets/amigaos: vgltex checks a GL 3.3 compatibility
+ context and BGRA colours
+
+7c creates an OpenGL 3.3 compatibility context (as programs ported from Windows ask for);
+9c draws with a GL_BGRA colour array. The desktop test also prints which GL 3.3 extensions
+are missing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/targets/amigaos/vgltex.c | 47 ++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/src/gallium/targets/amigaos/vgltex.c b/src/gallium/targets/amigaos/vgltex.c
+index 27a7837..97a98c2 100644
+--- a/src/gallium/targets/amigaos/vgltex.c
++++ b/src/gallium/targets/amigaos/vgltex.c
+@@ -33,6 +33,7 @@ extern void glLoadIdentity(void);
+ extern void glEnableClientState(GLenum array);
+ extern void glDisableClientState(GLenum array);
+ extern void glVertexPointer(GLint size, GLenum type, GLsizei stride, const void *ptr);
++extern void glColorPointer(GLint size, GLenum type, GLsizei stride, const void *ptr);
+ 
+ static int failures;
+ static const int W = 64, H = 64;
+@@ -307,6 +308,22 @@ static void test_feedback(void)
+    glDeleteProgram(p);
+ }
+ 
++static void test_compat33(MesaDrawable d)
++{
++   static const struct TagItem tags[] = {
++      { MESA_CONTEXT_API, MESA_API_OPENGL }, { MESA_CONTEXT_PROFILE, MESA_PROFILE_COMPATIBILITY },
++      { MESA_CONTEXT_MAJOR_VERSION, 3 }, { MESA_CONTEXT_MINOR_VERSION, 3 }, { TAG_DONE, 0 } };
++   MesaContext c;
++   MesaStatus rc = MesaCreateContext(d, tags, &c);
++   check(rc == MESA_STATUS_OK, "7c OpenGL 3.3 compatibility context");
++   if (rc != MESA_STATUS_OK)
++      return;
++   MesaMakeCurrent(c, d, d);
++   printf("     %s\n", glGetString(GL_VERSION));
++   MesaUnbindCurrent();
++   MesaDestroyContext(c);
++}
++
+ static void test_desktop(MesaDrawable d)
+ {
+    static const struct TagItem tags[] = {
+@@ -318,6 +335,20 @@ static void test_desktop(MesaDrawable d)
+       return;
+    MesaMakeCurrent(c, d, d);
+    printf("     %s\n", glGetString(GL_VERSION));
++   {
++      /* what GL 3.3 needs beyond 3.2 (Mesa's version.c); printed when missing */
++      static const char *const need33[] = {
++         "GL_ARB_blend_func_extended", "GL_ARB_explicit_attrib_location", "GL_ARB_instanced_arrays",
++         "GL_ARB_shader_bit_encoding", "GL_ARB_texture_rgb10_a2ui", "GL_ARB_timer_query",
++         "GL_ARB_vertex_type_2_10_10_10_rev", "GL_EXT_texture_swizzle", "GL_EXT_vertex_array_bgra" };
++      const char *ext = (const char *)glGetString(GL_EXTENSIONS);
++      for (unsigned i = 0; ext && i < sizeof(need33) / sizeof(need33[0]); i++) {
++         const char *f = strstr(ext, need33[i]);
++         size_t n = strlen(need33[i]);
++         if (!f || (f[n] != ' ' && f[n] != 0))
++            printf("     missing for GL 3.3: %s\n", need33[i]);
++      }
++   }
+    glViewport(0, 0, W, H);
+    glMatrixMode(0x1701 /* GL_PROJECTION */);
+    glLoadIdentity();
+@@ -345,6 +376,21 @@ static void test_desktop(MesaDrawable d)
+    glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+    check(px_is(16, 32, 0, 0, 0, "short") && px_is(48, 32, 255, 255, 255, "short"),
+          "9b GL_SHORT vertex array");
++   /* 9c: GL_BGRA colours (EXT_vertex_array_bgra; virgl on big-endian CPUs gets it through
++    * u_vbuf's conversion): red on the left, green on the right, given as B, G, R, A bytes */
++   {
++      static const GLubyte bgra[] = { 0, 0, 255, 255,  0, 0, 255, 255,  0, 0, 255, 255,  0, 0, 255, 255,
++                                      0, 255, 0, 255,  0, 255, 0, 255,  0, 255, 0, 255,  0, 255, 0, 255 };
++      static const GLshort q[] = { -1, -1, 0, -1, 0, 1, -1, 1,  0, -1, 1, -1, 1, 1, 0, 1 };
++      glClear(GL_COLOR_BUFFER_BIT);
++      glEnableClientState(0x8076 /* GL_COLOR_ARRAY */);
++      glVertexPointer(2, GL_SHORT, 0, q);
++      glColorPointer(0x80E1 /* GL_BGRA */, GL_UNSIGNED_BYTE, 0, bgra);
++      glDrawArrays(0x0007 /* GL_QUADS */, 0, 8);
++      glDisableClientState(0x8076);
++      check(glGetError() == GL_NO_ERROR && px_is(16, 32, 255, 0, 0, "bgra") && px_is(48, 32, 0, 255, 0, "bgra"),
++            "9c GL_BGRA colour array");
++   }
+    glDisableClientState(GL_VERTEX_ARRAY);
+    MesaSwapBuffers(d);
+    MesaUnbindCurrent();
+@@ -375,6 +421,7 @@ int main(void)
+    MesaUnbindCurrent();
+    MesaDestroyContext(c);
+    test_desktop(d);
++   test_compat33(d);
+    MesaDestroyDrawable(d);
+    IIntuition->CloseWindow(win);
+    printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+-- 
+2.53.0
+

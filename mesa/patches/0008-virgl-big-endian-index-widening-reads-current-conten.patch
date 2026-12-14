@@ -1,0 +1,142 @@
+From 99ddc8bac63fc8481458ca8a671c4f962c451796 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:28:54 +0100
+Subject: [PATCH 08/10] virgl: big-endian index widening reads current contents
+
+8- and 16-bit indices from a buffer were widened from the guest copy without looking at
+clean_mask. After a write through a staging buffer (glBufferSubData on a busy buffer), a
+copy into the buffer or a GPU write, the guest copy is stale and the draw used old indices.
+Such a buffer is now read through a PIPE_MAP_READ map, which reads the host's contents
+back. Indices past the end of the buffer are not read. 32-bit indices are in the host's
+order already and are bound as they are (they were widened too). Indirect draws with 8-
+or 16-bit indices go through util_draw_indirect, since their indices must be known to be
+widened (they reached the host word-swapped).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/virgl/virgl_context.c | 76 ++++++++++++++++++-----
+ 1 file changed, 60 insertions(+), 16 deletions(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_context.c b/src/gallium/drivers/virgl/virgl_context.c
+index e6d44fa..d5fef76 100644
+--- a/src/gallium/drivers/virgl/virgl_context.c
++++ b/src/gallium/drivers/virgl/virgl_context.c
+@@ -1033,6 +1033,7 @@ static void virgl_draw_vbo(struct pipe_context *ctx,
+        !dinfo->primitive_restart &&
+        !u_trim_pipe_prim(dinfo->mode, (unsigned*)&draws[0].count))
+       return;
++   struct pipe_draw_start_count_bias draw0 = draws[0];
+ 
+    if (!(rs->caps.caps.v1.prim_mask & (1 << dinfo->mode))) {
+       util_primconvert_save_rasterizer_state(vctx->primconvert, &vctx->rs_state.rs);
+@@ -1041,20 +1042,48 @@ static void virgl_draw_vbo(struct pipe_context *ctx,
+    }
+ #if UTIL_ARCH_BIG_ENDIAN
+    /* Buffers reach the host in 32-bit words (virgl_endian.h), so 8- and 16-bit indices
+-    * would arrive in the wrong order: draw with 32-bit indices made from them. */
+-   if (info.index_size && !indirect) {
++    * would arrive in the wrong order: draw with 32-bit indices made from them. 32-bit
++    * indices are in the host's order already and are drawn as they are. An indirect draw
++    * with such indices is read on the CPU and drawn as direct draws (the indices to widen
++    * must be known). */
++   if ((info.index_size == 1 || info.index_size == 2) && indirect && indirect->buffer) {
++      util_draw_indirect(ctx, &info, drawid_offset, indirect);
++      return;
++   }
++   if ((info.index_size == 1 || info.index_size == 2) && !indirect) {
+       const uint8_t *src;
++      unsigned src_base = 0;           /* the byte of src that index 'first' starts at */
+       bool words_swapped;
+-      unsigned size = info.index_size, count = draws[0].count;
+-      unsigned first = draws[0].start * size;
++      struct pipe_transfer *src_xfer = NULL;
++      unsigned size = info.index_size, count = draw0.count;
++      unsigned first = draw0.start * size;
+ 
+       if (info.has_user_indices) {
+          src = (const uint8_t *)info.index.user;
++         src_base = first;
+          words_swapped = false;
+       } else {
+          struct virgl_resource *ires = virgl_resource(info.index.resource);
+-         src = rs->vws->resource_map(rs->vws, ires->hw_res);
+-         words_swapped = true;               /* the guest copy is in the host's order */
++         unsigned avail = info.index.resource->width0;
++         if (first >= avail)
++            return;
++         if (count > (avail - first) / size)
++            count = (avail - first) / size;   /* indices past the buffer are not read */
++         if (!count)
++            return;
++         if ((ires->clean_mask & 1) && !ires->use_staging) {
++            /* the guest copy holds the contents, in the host's order */
++            src = rs->vws->resource_map(rs->vws, ires->hw_res);
++            src_base = first;
++            words_swapped = true;
++         } else {
++            /* the host has newer contents than the guest copy (a write through a staging
++             * buffer, a copy or a GPU write into the buffer): read them back, in the CPU's
++             * order */
++            src = pipe_buffer_map_range(ctx, info.index.resource, first, count * size,
++                                        PIPE_MAP_READ, &src_xfer);
++            words_swapped = false;
++         }
+          if (!src)
+             return;
+       }
+@@ -1062,19 +1091,34 @@ static void virgl_draw_vbo(struct pipe_context *ctx,
+       uint32_t *dst = NULL;
+       u_upload_alloc_ref(vctx->uploader, 0, count * 4, 4, &ib.offset, &ib.buffer,
+                          (void **)&dst);
+-      if (!dst)
++      if (!dst) {
++         if (src_xfer)
++            pipe_buffer_unmap(ctx, src_xfer);
+          return;
+-      for (unsigned i = 0; i < count; i++) {
+-         unsigned o = first + i * size;
+-         uint32_t v = 0;
+-         for (unsigned b = 0; b < size; b++) {
+-            unsigned a = o + b;
+-            if (words_swapped)
++      }
++      if (!words_swapped && size == 2) {
++         const uint16_t *s16 = (const uint16_t *)(src + src_base);
++         for (unsigned i = 0; i < count; i++)
++            dst[i] = s16[i];
++      } else if (!words_swapped) {
++         const uint8_t *s8 = src + src_base;
++         for (unsigned i = 0; i < count; i++)
++            dst[i] = s8[i];
++      } else {
++         for (unsigned i = 0; i < count; i++) {
++            unsigned o = src_base + i * size;
++            uint32_t v = 0;
++            for (unsigned b = 0; b < size; b++) {
++               unsigned a = o + b;
+                a = (a & ~3u) | (3 - (a & 3));
+-            v = (v << 8) | src[a];
++               v = (v << 8) | src[a];
++            }
++            dst[i] = v;                      /* the uploader's unmap swaps it */
+          }
+-         dst[i] = v;                         /* the uploader's unmap swaps it */
+       }
++      if (src_xfer)
++         pipe_buffer_unmap(ctx, src_xfer);
++      draw0.count = count;
+       ib.index_size = 4;
+       info.index_size = 4;
+       info.has_user_indices = false;
+@@ -1104,7 +1148,7 @@ static void virgl_draw_vbo(struct pipe_context *ctx,
+ 
+    virgl_hw_set_vertex_buffers(vctx);
+ 
+-   virgl_encoder_draw_vbo(vctx, &info, drawid_offset, indirect, &draws[0]);
++   virgl_encoder_draw_vbo(vctx, &info, drawid_offset, indirect, &draw0);
+ 
+    pipe_resource_reference(&ib.buffer, NULL);
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,209 @@
+From 2c90c164f895dfb358e0f46fea4181282b971f05 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 18:21:55 +0100
+Subject: [PATCH 07/18] util: shader disk cache on AmigaOS
+
+- Cache directory PROGDIR:mesa_shader_cache by default (no HOME), and volume names
+  ("RAM:") joined without a slash.
+- No fstatat in clib4: stat the path in the directory.
+- Index in memory: clib4 cannot map the index file shared.
+- Entries written at once, without the writer thread: a thread inside mesa.library could
+  be stopped by the client's CTRL-C, and the exit then waited for it forever.
+- No flock on the temporary file: clib4 keeps a directory lock per locked file and loses
+  it when the file is renamed, so every cache directory stayed in use.
+- virgl: a build stamp from the library (mesa_rig_build_id) in the cache key, as there is
+  no ELF build-id note to find at run time.
+---
+ src/gallium/drivers/virgl/virgl_screen.c |  6 +++
+ src/util/disk_cache.c                    | 36 +++++++++++++++-
+ src/util/disk_cache_os.c                 | 53 +++++++++++++++++++++++-
+ 3 files changed, 93 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_screen.c b/src/gallium/drivers/virgl/virgl_screen.c
+index 97a89e7..86dcf58 100644
+--- a/src/gallium/drivers/virgl/virgl_screen.c
++++ b/src/gallium/drivers/virgl/virgl_screen.c
+@@ -939,6 +939,12 @@ static void virgl_disk_cache_create(struct virgl_screen *screen)
+    assert(id_sha1);
+ 
+    _mesa_blake3_update(&blake3_ctx, id_sha1, build_id_len);
++#elif defined(__amigaos4__)
++   /* No ELF build-id note to find at run time: the rig's mesa.library defines a build
++    * stamp, so a rebuilt library never reads shaders cached by an older one. */
++   extern const char mesa_rig_build_id[] __attribute__((weak));
++   if (mesa_rig_build_id)
++      _mesa_blake3_update(&blake3_ctx, mesa_rig_build_id, strlen(mesa_rig_build_id));
+ #endif
+ 
+    /* When we switch the host the caps might change and then we might have to
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 1f43388..fe4365f 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -77,6 +77,13 @@ disk_cache_init_queue(struct disk_cache *cache)
+    if (util_queue_is_initialized(&cache->cache_queue))
+       return true;
+ 
++#if defined(__amigaos4__)
++   /* No writer thread on AmigaOS: entries are written at once by disk_cache_put (see
++    * there). A thread started inside mesa.library could be stopped by the client's
++    * CTRL-C, and then the wait for it at exit never ends. */
++   return true;
++#endif
++
+    /* 4 threads were chosen below because just about all modern CPUs currently
+     * available that run Mesa have *at least* 4 cores. For these CPUs allowing
+     * more threads can result in the queue being processed faster, thus
+@@ -352,7 +359,8 @@ disk_cache_destroy(struct disk_cache *cache)
+ void
+ disk_cache_wait_for_idle(struct disk_cache *cache)
+ {
+-   util_queue_finish(&cache->cache_queue);
++   if (util_queue_is_initialized(&cache->cache_queue))
++      util_queue_finish(&cache->cache_queue);
+ }
+ 
+ void
+@@ -565,6 +573,17 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
+                const void *data, size_t size,
+                struct cache_item_metadata *cache_item_metadata)
+ {
++#if defined(__amigaos4__)
++   if (cache->path_init_failed)
++      return;
++   struct disk_cache_put_job *sync_job =
++      create_put_job(cache, key, (void*)data, size, cache_item_metadata, false);
++   if (sync_job) {
++      cache_put(sync_job, NULL, 0);
++      destroy_put_job(sync_job, NULL, 0);
++   }
++   return;
++#endif
+    if (!util_queue_is_initialized(&cache->cache_queue))
+       return;
+ 
+@@ -583,6 +602,21 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
+                       void *data, size_t size,
+                       struct cache_item_metadata *cache_item_metadata)
+ {
++#if defined(__amigaos4__)
++   if (cache->path_init_failed) {
++      free(data);
++      return;
++   }
++   struct disk_cache_put_job *sync_job =
++      create_put_job(cache, key, data, size, cache_item_metadata, true);
++   if (sync_job) {
++      cache_put(sync_job, NULL, 0);
++      destroy_put_job_nocopy(sync_job, NULL, 0);
++   } else {
++      free(data);
++   }
++   return;
++#endif
+    if (!util_queue_is_initialized(&cache->cache_queue)) {
+       free(data);
+       return;
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 66a3f5b..02aee0b 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -198,6 +198,13 @@ concatenate_and_mkdir(void *ctx, const char *path, const char *name,
+ {
+    char *new_path;
+ 
++#if defined(__amigaos4__)
++   /* "RAM:" + name is RAM:name; "RAM:/name" would be the parent of RAM: */
++   size_t len = strlen(path);
++   if (len && (path[len - 1] == ':' || path[len - 1] == '/'))
++      new_path = ralloc_asprintf(ctx, "%s%s", path, name);
++   else
++#endif
+    new_path = ralloc_asprintf(ctx, "%s/%s", path, name);
+ 
+    if (find_or_create_dir(new_path, mkdir) == 0)
+@@ -232,6 +239,18 @@ free_lru_file_list(struct list_head *lru_file_list)
+  * NULL on any error). The caller should free the linked list via
+  * free_lru_file_list() when finished.
+  */
++#if defined(__amigaos4__)
++/* clib4 has no fstatat: stat the file by its path in the directory instead. */
++static int
++os4_stat_in_dir(const char *dir_path, const char *name, struct stat *sb)
++{
++   char path[1024];
++   snprintf(path, sizeof(path), "%s/%s", dir_path, name);
++   return stat(path, sb);
++}
++#define fstatat(fd, name, sb, flags) ((void)(fd), os4_stat_in_dir(dir_path, (name), (sb)))
++#endif
++
+ static struct list_head *
+ choose_lru_file_matching(const char *dir_path,
+                          bool (*predicate)(const char *dir_path,
+@@ -803,7 +822,12 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+     * open with the flock held. So just let that file be responsible
+     * for writing the file.
+     */
+-#ifdef HAVE_FLOCK
++#if defined(__amigaos4__)
++   /* No flock: clib4 keeps a lock on the file's directory for each locked file and
++    * loses track of it when the file is renamed below, so every cache directory stayed
++    * "in use". The rig's mesa.library serialises all calls anyway. */
++   int err = 0;
++#elif defined(HAVE_FLOCK)
+    int err = flock(fd, LOCK_EX | LOCK_NB);
+ #else
+    struct flock lock = {
+@@ -926,6 +950,16 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+          return NULL;
+    }
+ 
++#if defined(__amigaos4__)
++   /* No HOME on AmigaOS: by default the cache lives beside the program, as in kas1e's
++    * mesa.library (PROGDIR:mesa_shader_cache). */
++   if (path == NULL) {
++      path = concatenate_and_mkdir(mem_ctx, "PROGDIR:", cache_dir_name, mkdir);
++      if (!path)
++         return NULL;
++   }
++#endif
++
+    if (path == NULL) {
+       const char *xdg_cache_home = os_get_option_secure("XDG_CACHE_HOME");
+ 
+@@ -1104,6 +1138,19 @@ disk_cache_touch_cache_user_marker(char *path)
+ bool
+ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+ {
++#if defined(__amigaos4__)
++   /* clib4 cannot map a file shared, and without the index the cache stores nothing.
++    * Keep the index in memory: it only counts the cache size (for eviction) and the
++    * keys stored, so the count starts again with each program. */
++   size_t mem_size = sizeof(*cache->size) + CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE;
++   cache->index_mmap = calloc(1, mem_size);
++   if (!cache->index_mmap)
++      return false;
++   cache->index_mmap_size = mem_size;
++   cache->size = (p_atomic_uint64_t *) cache->index_mmap;
++   cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
++   return true;
++#endif
+    int fd = -1;
+    bool mapped = false;
+ 
+@@ -1180,7 +1227,11 @@ path_fail:
+ void
+ disk_cache_destroy_mmap(struct disk_cache *cache)
+ {
++#if defined(__amigaos4__)
++   free(cache->index_mmap);
++#else
+    munmap(cache->index_mmap, cache->index_mmap_size);
++#endif
+ }
+ 
+ void *
+-- 
+2.53.0
+

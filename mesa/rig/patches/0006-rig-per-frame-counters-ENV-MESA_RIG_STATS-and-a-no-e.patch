@@ -1,0 +1,409 @@
+From 74fd8f4643de4d4629e242433a230061a6baee65 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 00:33:11 +0100
+Subject: [PATCH 06/18] rig: per-frame counters (ENV:MESA_RIG_STATS) and a
+ no-error switch
+
+Test rig only. ENV:MESA_RIG_STATS=1 prints, every 2 seconds, per frame: draws, u_vbuf
+conversions, index widening, waits, fence waits (and who waited), readbacks, swapped
+bytes, submits, and the time spent inside mesa.library, in busy checks, widening and
+swapping. Timing reads the E-clock only while the switch is on.
+ENV:MESA_RIG_NO_ERROR=1 creates contexts with KHR_no_error.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/auxiliary/util/u_vbuf.c           |  3 +
+ src/gallium/drivers/virgl/virgl_context.c     |  7 ++
+ src/gallium/drivers/virgl/virgl_endian.h      |  2 +
+ src/gallium/drivers/virgl/virgl_resource.c    |  5 +
+ src/gallium/frontends/amigaos/amigaos_mesa.c  | 95 +++++++++++++++++++
+ .../virgl/amigaos/virgl_amigaos_winsys.c      | 30 +++++-
+ src/util/rig_stats.h                          | 42 ++++++++
+ 7 files changed, 180 insertions(+), 4 deletions(-)
+ create mode 100644 src/util/rig_stats.h
+
+diff --git a/src/gallium/auxiliary/util/u_vbuf.c b/src/gallium/auxiliary/util/u_vbuf.c
+index ccf8d9d..2548355 100644
+--- a/src/gallium/auxiliary/util/u_vbuf.c
++++ b/src/gallium/auxiliary/util/u_vbuf.c
+@@ -85,6 +85,7 @@
+  * The module also has its own CSO cache of vertex element states.
+  */
+ 
++#include "util/rig_stats.h"
+ #include "util/u_vbuf.h"
+ 
+ #include "util/u_dump.h"
+@@ -524,6 +525,8 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+             num_vertices = (size + stride - 1) / stride;
+          }
+ 
++         rig_stats.vbuf_translates++;
++         rig_stats.vbuf_bytes += size;
+          map = pipe_buffer_map_range(mgr->pipe, vb->buffer.resource, offset, size,
+                                      PIPE_MAP_READ, &vb_transfer[i]);
+       }
+diff --git a/src/gallium/drivers/virgl/virgl_context.c b/src/gallium/drivers/virgl/virgl_context.c
+index d921448..b7bc5d3 100644
+--- a/src/gallium/drivers/virgl/virgl_context.c
++++ b/src/gallium/drivers/virgl/virgl_context.c
+@@ -48,6 +48,7 @@
+ #include "util/u_blitter.h"
+ 
+ #include "virgl_encode.h"
++#include "util/rig_stats.h"
+ #include "virgl_context.h"
+ #include "virtio-gpu/virgl_protocol.h"
+ #include "virgl_resource.h"
+@@ -698,6 +699,7 @@ static void *virgl_shader_encoder(struct pipe_context *ctx,
+                                   unsigned type)
+ {
+    struct virgl_context *vctx = virgl_context(ctx);
++   rig_stats.shaders++;
+    struct virgl_screen *rs = virgl_screen(ctx->screen);
+    uint32_t handle;
+    const struct tgsi_token *tokens;
+@@ -1034,6 +1036,7 @@ static void virgl_draw_vbo(struct pipe_context *ctx,
+    struct virgl_screen *rs = virgl_screen(ctx->screen);
+    struct virgl_indexbuf ib = { 0 };
+    struct pipe_draw_info info = *dinfo;
++   rig_stats.draws++;
+ 
+    if (!indirect &&
+        !dinfo->primitive_restart &&
+@@ -1094,6 +1097,9 @@ static void virgl_draw_vbo(struct pipe_context *ctx,
+             return;
+       }
+ 
++      rig_stats.index_widens++;
++      rig_stats.index_count += count;
++      uint64_t widen_t0 = rig_stats_now_us();
+       uint32_t *dst = NULL;
+       u_upload_alloc_ref(vctx->uploader, 0, count * 4, 4, &ib.offset, &ib.buffer,
+                          (void **)&dst);
+@@ -1139,6 +1145,7 @@ static void virgl_draw_vbo(struct pipe_context *ctx,
+       }
+       if (info.primitive_restart)
+          info.restart_index = 0xFFFFFFFFu;
++      rig_stats.widen_us += rig_stats_now_us() - widen_t0;
+       if (src_xfer)
+          pipe_buffer_unmap(ctx, src_xfer);
+       draw0.count = count;
+diff --git a/src/gallium/drivers/virgl/virgl_endian.h b/src/gallium/drivers/virgl/virgl_endian.h
+index 9f509f0..49e00b6 100644
+--- a/src/gallium/drivers/virgl/virgl_endian.h
++++ b/src/gallium/drivers/virgl/virgl_endian.h
+@@ -17,6 +17,7 @@
+ #ifndef VIRGL_ENDIAN_H
+ #define VIRGL_ENDIAN_H
+ 
++#include "util/rig_stats.h"
+ #include "util/format/u_format.h"
+ #include "util/u_endian.h"
+ #include "util/u_math.h"
+@@ -45,6 +46,7 @@ static inline void
+ virgl_swap_units(void *data, unsigned unit, size_t count)
+ {
+ #if UTIL_ARCH_BIG_ENDIAN
++   rig_stats.swap_bytes += (uint64_t)unit * count;
+    switch (unit) {
+    case 2: {
+       uint16_t *p = data;
+diff --git a/src/gallium/drivers/virgl/virgl_resource.c b/src/gallium/drivers/virgl/virgl_resource.c
+index 137cdf9..ee0f974 100644
+--- a/src/gallium/drivers/virgl/virgl_resource.c
++++ b/src/gallium/drivers/virgl/virgl_resource.c
+@@ -20,6 +20,7 @@
+  * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+  * USE OR OTHER DEALINGS IN THE SOFTWARE.
+  */
++#include "util/rig_stats.h"
+ #include "util/u_drm.h"
+ #include "util/format/u_format.h"
+ #include "util/u_inlines.h"
+@@ -611,6 +612,8 @@ virgl_resource_transfer_map(struct pipe_context *ctx,
+    /* big-endian: the region goes to the CPU's order now (when its contents matter) and back
+     * to the host's at unmap */
+    unsigned swap_unit = virgl_resource_swap_unit(resource);
++   if (resource->target == PIPE_BUFFER && (usage & PIPE_MAP_READ))
++      rig_stats.read_maps++;
+    if (swap_unit > 1 && (usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) && !is_blob) {
+       trans->swap_ptr = map_addr;
+       trans->swap_unit = swap_unit;
+@@ -673,6 +676,7 @@ void virgl_transfer_to_host_order(struct virgl_transfer *trans)
+ #if UTIL_ARCH_BIG_ENDIAN
+    if (trans->swap_unit <= 1 || !trans->swap_ptr)
+       return;
++   uint64_t swap_t0 = rig_stats_now_us();
+    const struct pipe_box *b = &trans->base.box;
+    if (trans->base.resource->target == PIPE_BUFFER && !trans->swap_whole &&
+        (trans->base.usage & PIPE_MAP_FLUSH_EXPLICIT) && !(trans->base.usage & PIPE_MAP_READ)) {
+@@ -686,6 +690,7 @@ void virgl_transfer_to_host_order(struct virgl_transfer *trans)
+       virgl_convert_texels(trans->base.resource->format, trans->swap_ptr, b->width, b->height,
+                            b->depth, trans->base.stride, trans->base.layer_stride);
+    trans->swap_unit = 0;
++   rig_stats.swap_us += rig_stats_now_us() - swap_t0;
+ #else
+    (void)trans;
+ #endif
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.c b/src/gallium/frontends/amigaos/amigaos_mesa.c
+index 9115516..6dbf0ae 100644
+--- a/src/gallium/frontends/amigaos/amigaos_mesa.c
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.c
+@@ -14,6 +14,7 @@
+  * global (one task).
+  */
+ 
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -37,6 +38,93 @@
+ #include "virgl/amigaos/virgl_amigaos_public.h"
+ 
+ #include "amigaos_mesa.h"
++#include "util/rig_stats.h"
++#include <devices/timer.h>
++#include <proto/timer.h>
++
++struct rig_stats rig_stats;
++__typeof__(rig_lib_time) rig_lib_time;
++int rig_stats_timing;
++
++/* timer.device's E-clock (clock_gettime is not usable from the library) */
++static uint64_t rig_clock_us(void);
++
++uint64_t
++rig_stats_now_us(void)
++{
++   return rig_stats_timing ? rig_clock_us() : 0;
++}
++
++static uint64_t
++rig_clock_us(void)
++{
++   static struct TimerIFace *itimer;
++   static struct TimeRequest treq;
++   static uint32_t freq;
++   if (!itimer) {
++      if (IExec->OpenDevice(TIMERNAME, UNIT_ECLOCK, (struct IORequest *)&treq, 0) != 0)
++         return 0;
++      itimer = (struct TimerIFace *)IExec->GetInterface(
++         (struct Library *)treq.Request.io_Device, "main", 1, NULL);
++      if (!itimer)
++         return 0;
++   }
++   struct EClockVal ev;
++   freq = itimer->ReadEClock(&ev);
++   uint64_t ticks = ((uint64_t)ev.ev_hi << 32) | ev.ev_lo;
++   return freq ? ticks * 1000000u / freq : 0;
++}
++
++/* ENV:MESA_RIG_STATS=1: every 2 seconds (or 100 frames without a timer), the counters per
++ * frame to the debug buffer */
++static void
++rig_stats_frame(void)
++{
++   static uint64_t since;
++   static uint32_t checks;
++   static bool announced;
++   rig_stats.frames++;
++   uint64_t now = rig_clock_us();
++   if (now ? now - since < 2000000 : rig_stats.frames < 100)
++      return;
++   char v[8];
++   bool enabled = IDOS->GetVar("MESA_RIG_STATS", v, sizeof(v), GVF_GLOBAL_ONLY) > 0 && v[0] == '1';
++   rig_stats_timing = enabled;
++   if (!enabled || checks++ == 0) {    /* the first window counts start-up: dropped */
++      memset(&rig_stats, 0, sizeof(rig_stats));
++      memset(&rig_lib_time, 0, sizeof(rig_lib_time));
++      since = now;
++      return;
++   }
++   if (!announced) {
++      IExec->DebugPrintF("rig: stats on (timer %s)\n", now ? "E-clock" : "none: per 100 frames");
++      announced = true;
++   }
++   struct rig_stats s = rig_stats;
++   double f = s.frames ? s.frames : 1, secs = now ? (now - since) / 1e6 : 1;
++   char line[400];
++   snprintf(line, sizeof(line), "rig: %.1f fps | per frame: draws %.1f vbuf %.1f (%.0f KB) idx %.1f (%.0f) "
++                      "waits %.1f (%.1f ms) fwaits %.1f (%.1f ms) readbacks %.1f readmaps %.1f "
++                      "swap %.0f KB upload %.0f KB submits %.1f | shaders %lu\n",
++                      s.frames / secs, s.draws / f, s.vbuf_translates / f, s.vbuf_bytes / f / 1024,
++                      s.index_widens / f, s.index_count / f, s.waits / f, s.wait_us / f / 1000,
++                      s.fence_waits / f, s.fence_wait_us / f / 1000, s.readbacks / f,
++                      s.read_maps / f, s.swap_bytes / f / 1024, s.upload_bytes / f / 1024,
++                      s.submits / f, (unsigned long)s.shaders);
++   IExec->DebugPrintF("%s", line);
++   snprintf(line, sizeof(line), "rig: per frame: in library %.1f ms (%.0f calls), busy checks %.1f (%.2f ms), "
++            "widening %.2f ms, swapping %.2f ms\n",
++            rig_lib_time.us / f / 1000, rig_lib_time.calls / f, s.busy_checks / f,
++            s.busy_us / f / 1000, s.widen_us / f / 1000, s.swap_us / f / 1000);
++   IExec->DebugPrintF("%s", line);
++   memset(&rig_lib_time, 0, sizeof(rig_lib_time));
++   if (s.fence_waits)
++      IExec->DebugPrintF("rig: fence wait from %p %p %p (rig_stats_frame at %p)\n",
++                         s.wait_caller[0], s.wait_caller[1], s.wait_caller[2],
++                         (void *)rig_stats_frame);
++   memset(&rig_stats, 0, sizeof(rig_stats));
++   since = now;
++}
+ 
+ struct MesaDrawableImpl {
+    struct pipe_frontend_drawable base;
+@@ -503,6 +591,12 @@ MesaCreateContext(MesaDrawable drawable, const struct TagItem *tags, MesaContext
+    attribs.major = major;
+    attribs.minor = minor;
+    attribs.visual = drawable->visual;
++   {
++      /* test switch: ENV:MESA_RIG_NO_ERROR=1 skips GL error checking (KHR_no_error) */
++      char v[8];
++      if (IDOS->GetVar("MESA_RIG_NO_ERROR", v, sizeof(v), GVF_GLOBAL_ONLY) > 0 && v[0] == '1')
++         attribs.flags |= ST_CONTEXT_FLAG_NO_ERROR;
++   }
+ 
+    MesaContext c = CALLOC_STRUCT(MesaContextImpl);
+    if (!c)
+@@ -582,6 +676,7 @@ MesaSwapBuffers(MesaDrawable d)
+    if (d->visual.buffer_mask & ST_ATTACHMENT_BACK_LEFT_MASK)
+       present(st, d, d->textures[ST_ATTACHMENT_BACK_LEFT]);
+    drawable_check_size(d);
++   rig_stats_frame();
+    return MESA_STATUS_OK;
+ }
+ 
+diff --git a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+index fc286f0..1753f29 100644
+--- a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
++++ b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+@@ -57,6 +57,7 @@
+ #include "virtio-gpu/virgl_protocol.h"
+ 
+ #include "virgl_amigaos_winsys.h"
++#include "util/rig_stats.h"
+ #include "virgl_amigaos_public.h"
+ 
+ /* Gets a pointer to the virgl_hw_res containing the pointed to cache entry. */
+@@ -100,7 +101,11 @@ static bool virgl_amigaos_resource_is_busy(struct virgl_winsys *vws,
+    if (!p_atomic_read(&res->maybe_busy))
+       return false;
+ 
+-   if (aws->iface->Wait(aws->session, res->res_handle, 0) == VGPU_ERR_BUSY)
++   uint64_t t0 = rig_stats_now_us();
++   bool busy = aws->iface->Wait(aws->session, res->res_handle, 0) == VGPU_ERR_BUSY;
++   rig_stats.busy_checks++;
++   rig_stats.busy_us += rig_stats_now_us() - t0;
++   if (busy)
+       return true;
+ 
+    p_atomic_set(&res->maybe_busy, false);
+@@ -115,8 +120,13 @@ static void virgl_amigaos_resource_wait(struct virgl_winsys *vws,
+    if (!p_atomic_read(&res->maybe_busy))
+       return;
+ 
+-   if (aws->iface->Wait(aws->session, res->res_handle, -1) != VGPU_OK)
+-      _debug_printf("virgl: waiting got an error, slow gpu or hang?\n");
++   uint64_t t0 = rig_stats_now_us();
++   if (aws->iface->Wait(aws->session, res->res_handle, 0) == VGPU_ERR_BUSY) {
++      if (aws->iface->Wait(aws->session, res->res_handle, -1) != VGPU_OK)
++         _debug_printf("virgl: waiting got an error, slow gpu or hang?\n");
++      rig_stats.waits++;
++      rig_stats.wait_us += rig_stats_now_us() - t0;
++   }
+ 
+    p_atomic_set(&res->maybe_busy, false);
+ }
+@@ -238,6 +248,7 @@ virgl_bo_transfer_put(struct virgl_winsys *vws,
+ 
+    p_atomic_set(&res->maybe_busy, true);
+    /* as the Linux winsys: no explicit stride without blob resources (the host derives it) */
++   rig_stats.upload_bytes += (uint64_t)box->width * box->height * box->depth;
+    return aws->iface->TransferToHost(aws->session, aws->ctx, res->res_handle, &b, level, 0, 0,
+                                      buf_offset) == VGPU_OK ? 0 : -1;
+ }
+@@ -253,6 +264,7 @@ virgl_bo_transfer_get(struct virgl_winsys *vws,
+    struct VGPUBox b = { box->x, box->y, box->z, box->width, box->height, box->depth };
+ 
+    p_atomic_set(&res->maybe_busy, true);
++   rig_stats.readbacks++;
+    return aws->iface->TransferFromHost(aws->session, aws->ctx, res->res_handle, &b, level, 0, 0,
+                                        buf_offset) == VGPU_OK ? 0 : -1;
+ }
+@@ -534,6 +546,7 @@ static int virgl_amigaos_winsys_submit_cmd(struct virgl_winsys *vws,
+       return 0;
+ 
+    uint64 fence64 = 0;
++   rig_stats.submits++;
+    if (aws->iface->Submit(aws->session, aws->ctx, (const uint32 *)cbuf->buf, cbuf->base.cdw,
+                           (const uint32 *)cbuf->res_hlist, cbuf->cres, &fence64) != VGPU_OK) {
+       _debug_printf("virgl: submit failed - expect bad rendering\n");
+@@ -610,7 +623,16 @@ static bool virgl_fence_wait(struct virgl_winsys *vws,
+       timeout_ms = ms > INT32_MAX ? -1 : (int32_t)ms;
+    }
+ 
+-   return aws->iface->WaitFence(aws->session, fence->fence, timeout_ms) == VGPU_OK;
++   uint64_t t0 = rig_stats_now_us();
++   bool ok = aws->iface->WaitFence(aws->session, fence->fence, timeout_ms) == VGPU_OK;
++   if (timeout_ms != 0) {
++      rig_stats.wait_caller[0] = __builtin_return_address(0);
++      rig_stats.wait_caller[1] = __builtin_return_address(1);
++      rig_stats.wait_caller[2] = __builtin_return_address(2);
++      rig_stats.fence_waits++;
++      rig_stats.fence_wait_us += rig_stats_now_us() - t0;
++   }
++   return ok;
+ }
+ 
+ static void virgl_fence_reference(struct virgl_winsys *vws,
+diff --git a/src/util/rig_stats.h b/src/util/rig_stats.h
+new file mode 100644
+index 0000000..49355fd
+--- /dev/null
++++ b/src/util/rig_stats.h
+@@ -0,0 +1,42 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * Test rig only: per-frame counters of the costs the big-endian virgl path adds
++ * (ENV:MESA_RIG_STATS=1 prints them to the debug buffer every 2 seconds).
++ */
++#ifndef RIG_STATS_H
++#define RIG_STATS_H
++
++#include <stdint.h>
++
++struct rig_stats {
++   uint32_t frames;
++   uint32_t draws;
++   uint32_t vbuf_translates;     /* u_vbuf conversions of vertex data */
++   uint64_t vbuf_bytes;          /* bytes of vertex buffers mapped for them */
++   uint32_t index_widens;        /* 8/16-bit indices made 32-bit */
++   uint64_t index_count;
++   uint32_t waits;               /* resource waits that blocked */
++   uint64_t wait_us;
++   uint32_t fence_waits;
++   uint64_t fence_wait_us;
++   uint32_t readbacks;           /* transfers from the host */
++   uint64_t swap_bytes;          /* bytes byte-swapped by the CPU */
++   uint32_t read_maps;           /* CPU read maps of buffers */
++   uint32_t shaders;             /* shader states created */
++   uint32_t submits;             /* command buffers sent */
++   uint64_t upload_bytes;        /* bytes sent with transfers to the host */
++   uint32_t busy_checks;         /* resource_is_busy calls that asked the device */
++   uint64_t busy_us;
++   uint64_t widen_us;            /* time widening indices */
++   uint64_t swap_us;             /* time swapping (virgl_transfer_to_host_order) */
++   void *wait_caller[3];         /* return addresses of the last fence wait */
++};
++
++extern struct rig_stats rig_stats;
++extern struct { uint32_t calls; uint64_t us; } rig_lib_time;
++
++uint64_t rig_stats_now_us(void);
++
++#endif
+-- 
+2.53.0
+

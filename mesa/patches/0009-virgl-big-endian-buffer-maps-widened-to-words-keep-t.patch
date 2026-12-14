@@ -1,0 +1,84 @@
+From e16154c713a4a03e40ade52e66d84ef1af4704c6 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:29:35 +0100
+Subject: [PATCH 09/10] virgl: big-endian buffer maps widened to words keep the
+ bytes around them
+
+Buffer maps are widened to whole 32-bit words on big-endian CPUs. With PIPE_MAP_DISCARD_RANGE
+the added bytes came from a staging buffer that never held them (or from a stale guest copy)
+and went back to the host over the buffer's contents: glBufferSubData of 2 bytes at offset 6
+on a busy buffer overwrote bytes 4 and 5. A widened map no longer discards its range. A
+widened write-only map with explicit flushes now goes to the CPU's order and back as a whole:
+its edge words held bytes in the host's order that the flush's swap turned around.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/virgl/virgl_resource.c | 17 ++++++++++++++++-
+ src/gallium/drivers/virgl/virgl_resource.h |  3 +++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_resource.c b/src/gallium/drivers/virgl/virgl_resource.c
+index f1b2eff..a2effc0 100644
+--- a/src/gallium/drivers/virgl/virgl_resource.c
++++ b/src/gallium/drivers/virgl/virgl_resource.c
+@@ -524,12 +524,20 @@ virgl_resource_transfer_map(struct pipe_context *ctx,
+    /* big-endian: buffers swap whole 32-bit words, so map whole words */
+    struct pipe_box map_box = *box;
+    uint32_t swap_delta = 0;
++   bool widened = false;
+    if (UTIL_ARCH_BIG_ENDIAN && resource->target == PIPE_BUFFER) {
+       unsigned start = box->x & ~3u;
+       unsigned end = MIN2(align(box->x + box->width, 4), align(resource->width0, 4));
+       swap_delta = box->x - start;
+       map_box.x = start;
+       map_box.width = end - start;
++      widened = map_box.x != box->x || map_box.width != box->width;
++      /* The bytes the widening adds are the buffer's own: with a discarded range they would
++       * come from a staging buffer that never held them (or from a stale guest copy) and go
++       * back to the host over its contents. */
++      if (widened && (usage & PIPE_MAP_DISCARD_RANGE) &&
++          !(usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE))
++         usage &= ~PIPE_MAP_DISCARD_RANGE;
+    }
+ 
+    trans = virgl_resource_create_transfer(vctx, resource,
+@@ -613,6 +621,13 @@ virgl_resource_transfer_map(struct pipe_context *ctx,
+                              (resource->target == PIPE_BUFFER &&
+                               !(usage & (PIPE_MAP_DISCARD_WHOLE_RESOURCE |
+                                          PIPE_MAP_FLUSH_EXPLICIT)));
++      /* a widened write-only map with explicit flushes: its edge words also hold bytes the
++       * caller does not write, so the whole box goes to the CPU's order and back */
++      if (widened && (usage & PIPE_MAP_FLUSH_EXPLICIT) && !(usage & PIPE_MAP_READ) &&
++          !(usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE)) {
++         trans->swap_whole = true;
++         contents_matter = true;
++      }
+       if (contents_matter) {
+          virgl_transfer_to_host_order(trans);    /* the same swap, the other way */
+          trans->swap_unit = swap_unit;
+@@ -656,7 +671,7 @@ void virgl_transfer_to_host_order(struct virgl_transfer *trans)
+    if (trans->swap_unit <= 1 || !trans->swap_ptr)
+       return;
+    const struct pipe_box *b = &trans->base.box;
+-   if (trans->base.resource->target == PIPE_BUFFER &&
++   if (trans->base.resource->target == PIPE_BUFFER && !trans->swap_whole &&
+        (trans->base.usage & PIPE_MAP_FLUSH_EXPLICIT) && !(trans->base.usage & PIPE_MAP_READ)) {
+       /* only the flushed range was written (whole words, see flush_region) */
+       if (trans->range.end > trans->range.start)
+diff --git a/src/gallium/drivers/virgl/virgl_resource.h b/src/gallium/drivers/virgl/virgl_resource.h
+index 44d0754..4c023c0 100644
+--- a/src/gallium/drivers/virgl/virgl_resource.h
++++ b/src/gallium/drivers/virgl/virgl_resource.h
+@@ -106,6 +106,9 @@ struct virgl_transfer {
+    void *swap_ptr;
+    unsigned swap_unit;
+    uint32_t swap_delta;
++   /* big-endian: a write-only map with explicit flushes that was widened to whole words: the
++    * whole mapped box is swapped (its edge words hold bytes the caller does not write) */
++   bool swap_whole;
+    /* big-endian CPUs: a read-only map of a buffer the GPU never wrote gets this copy in CPU
+     * order instead (freed at unmap); the guest copy is not touched */
+    void *ro_copy;
+-- 
+2.53.0
+

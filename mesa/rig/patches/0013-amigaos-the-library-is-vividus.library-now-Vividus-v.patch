@@ -1,0 +1,173 @@
+From 6511ebfc48d814b879ccc8a8d8b44f0fb8a1ee3c Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 15:31:53 +0100
+Subject: [PATCH 13/18] amigaos: the library is vividus.library now (Vividus
+ virtualis; was virtiogpu.library)
+
+---
+ src/gallium/drivers/virgl/virgl_endian.h             |  2 +-
+ src/gallium/frontends/amigaos/amigaos_mesa.c         |  2 +-
+ src/gallium/winsys/virgl/amigaos/meson.build         |  6 +++---
+ .../winsys/virgl/amigaos/virgl_amigaos_public.h      |  4 ++--
+ .../winsys/virgl/amigaos/virgl_amigaos_winsys.c      | 12 ++++++------
+ .../winsys/virgl/amigaos/virgl_amigaos_winsys.h      | 10 +++++-----
+ 6 files changed, 18 insertions(+), 18 deletions(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_endian.h b/src/gallium/drivers/virgl/virgl_endian.h
+index 49e00b6..7661497 100644
+--- a/src/gallium/drivers/virgl/virgl_endian.h
++++ b/src/gallium/drivers/virgl/virgl_endian.h
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2026 the virtiogpu.library authors.
++ * Copyright 2026 the vividus.library authors.
+  * SPDX-License-Identifier: MIT
+  */
+ /*
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.c b/src/gallium/frontends/amigaos/amigaos_mesa.c
+index 0e790d4..7b19321 100644
+--- a/src/gallium/frontends/amigaos/amigaos_mesa.c
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.c
+@@ -3,7 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  *
+  * AmigaOS 4 frontend: the mesa.library lifecycle calls (mesa/mesa_defs.h) over the
+- * Gallium state tracker, with the virgl driver on virtiogpu.library underneath.
++ * Gallium state tracker, with the virgl driver on vividus.library underneath.
+  *
+  * Modelled on the Haiku frontend (frontends/hgl). A drawable is a window's inner area;
+  * its colour buffer is a Gallium texture in the window's pixel format, presented by
+diff --git a/src/gallium/winsys/virgl/amigaos/meson.build b/src/gallium/winsys/virgl/amigaos/meson.build
+index d9841ba..8cbffc6 100644
+--- a/src/gallium/winsys/virgl/amigaos/meson.build
++++ b/src/gallium/winsys/virgl/amigaos/meson.build
+@@ -1,8 +1,8 @@
+-# Copyright 2026 the virtiogpu.library authors. SPDX-License-Identifier: MIT
++# Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT
+ #
+-# virgl winsys for AmigaOS 4 (virtiogpu.library). A sketch modelled on ../drm/meson.build:
++# virgl winsys for AmigaOS 4 (vividus.library). A sketch modelled on ../drm/meson.build:
+ # the AmigaOS build of mesa.library is kas1e's, so how this is hooked in is his choice.
+-# Needs the virtiogpu.library SDK headers (libraries/, interfaces/, proto/virtiogpu.h) and
++# Needs the vividus.library SDK headers (libraries/, interfaces/, proto/vividus.h) and
+ # graphics.library (WritePixelArray) at run time.
+ 
+ libvirglamigaos = static_library(
+diff --git a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_public.h b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_public.h
+index 7941ba6..d5130d9 100644
+--- a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_public.h
++++ b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_public.h
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2026 the virtiogpu.library authors. MIT licence (see virgl_amigaos_winsys.h).
++ * Copyright 2026 the vividus.library authors. MIT licence (see virgl_amigaos_winsys.h).
+  */
+ #ifndef VIRGL_AMIGAOS_PUBLIC_H
+ #define VIRGL_AMIGAOS_PUBLIC_H
+@@ -23,7 +23,7 @@ struct virgl_amigaos_drawable {
+ };
+ 
+ /*
+- * Opens virtiogpu.library, a session and a virgl context, and creates the virgl screen.
++ * Opens vividus.library, a session and a virgl context, and creates the virgl screen.
+  * NULL when there is no virtio-gpu with 3D (the caller then tries its other backends).
+  */
+ struct pipe_screen *
+diff --git a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+index 0821e88..3c95088 100644
+--- a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
++++ b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+@@ -1,6 +1,6 @@
+ /*
+  * Copyright 2014, 2015 Red Hat.
+- * Copyright 2026 the virtiogpu.library authors.
++ * Copyright 2026 the vividus.library authors.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining a
+  * copy of this software and associated documentation files (the "Software"),
+@@ -22,7 +22,7 @@
+  * USE OR OTHER DEALINGS IN THE SOFTWARE.
+  */
+ /*
+- * virgl winsys for AmigaOS 4 on QEMU's virtio-gpu, over virtiogpu.library.
++ * virgl winsys for AmigaOS 4 on QEMU's virtio-gpu, over vividus.library.
+  *
+  * Same structure as the Linux DRM winsys (../drm/virgl_drm_winsys.c); each ioctl there is a
+  * library method here:
+@@ -45,7 +45,7 @@
+ #include <proto/exec.h>
+ #include <proto/graphics.h>
+ #include <graphics/gfx.h>
+-#include <proto/virtiogpu.h>
++#include <proto/vividus.h>
+ 
+ #include "util/u_math.h"
+ #include "util/os_time.h"
+@@ -733,7 +733,7 @@ static void virgl_amigaos_flush_frontbuffer(struct virgl_winsys *vws,
+    else
+       b = (struct VGPUBox){ 0, 0, 0, res->width, res->height, 1 };
+ 
+-   /* virtiogpu.library 1.3: returns once the copy is queued; the library blits the picture
++   /* vividus.library 1.3: returns once the copy is queued; the library blits the picture
+     * when the host has made it, so the next frame is built meanwhile */
+    if (aws->async_present)
+       rc = aws->iface->PresentToRastPortAsync(aws->session, aws->ctx, res->res_handle, &b, d->rp,
+@@ -793,10 +793,10 @@ virgl_amigaos_winsys_create(void)
+    if (!aws)
+       return NULL;
+ 
+-   aws->lib = IExec->OpenLibrary(VIRTIOGPU_NAME, VIRTIOGPU_VERSION);
++   aws->lib = IExec->OpenLibrary(VIVIDUS_NAME, VIVIDUS_VERSION);
+    if (!aws->lib)
+       goto fail;
+-   aws->iface = (struct VirtioGPUIFace *)IExec->GetInterface(aws->lib, "main", 1, NULL);
++   aws->iface = (struct VividusIFace *)IExec->GetInterface(aws->lib, "main", 1, NULL);
+    if (!aws->iface)
+       goto fail;
+    /* fails when QEMU has no virtio-gpu-gl device: the caller tries its other backends */
+diff --git a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.h b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.h
+index 6a7ad14..c93f22c 100644
+--- a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.h
++++ b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.h
+@@ -1,6 +1,6 @@
+ /*
+  * Copyright 2014, 2015 Red Hat.
+- * Copyright 2026 the virtiogpu.library authors.
++ * Copyright 2026 the vividus.library authors.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining a
+  * copy of this software and associated documentation files (the "Software"),
+@@ -22,7 +22,7 @@
+  * USE OR OTHER DEALINGS IN THE SOFTWARE.
+  */
+ /*
+- * virgl winsys for AmigaOS 4 on QEMU's virtio-gpu, over virtiogpu.library.
++ * virgl winsys for AmigaOS 4 on QEMU's virtio-gpu, over vividus.library.
+  * Modelled on the Linux DRM winsys (../drm); the library methods take the place of the
+  * virtio-gpu ioctls one for one.
+  */
+@@ -35,7 +35,7 @@
+ #include "virgl/virgl_winsys.h"
+ #include "virgl_resource_cache.h"
+ 
+-struct VirtioGPUIFace;
++struct VividusIFace;
+ struct VGPUSession;
+ struct Library;
+ 
+@@ -57,10 +57,10 @@ struct virgl_hw_res {
+ struct virgl_amigaos_winsys {
+    struct virgl_winsys base;
+    struct Library *lib;
+-   struct VirtioGPUIFace *iface;
++   struct VividusIFace *iface;
+    struct VGPUSession *session;
+    uint32_t ctx;
+-   bool async_present;           /* virtiogpu.library 1.3: PresentToRastPortAsync */
++   bool async_present;           /* vividus.library 1.3: PresentToRastPortAsync */
+    struct virgl_resource_cache cache;
+    mtx_t mutex;
+ };
+-- 
+2.53.0
+

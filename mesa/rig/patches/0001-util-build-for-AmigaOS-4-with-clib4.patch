@@ -1,0 +1,262 @@
+From 2f94584934ce079779014b5bf9d99772560adf9e Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 13:20:17 +0100
+Subject: [PATCH 01/18] util: build for AmigaOS 4 with clib4
+
+DETECT_OS_AMIGAOS (POSIX), _GNU_SOURCE, AltiVec from exec.library instead of a SIGILL
+probe, open_memstream through a temporary file, total memory from AvailMem, and the
+calls clib4 lacks left out (mkstemps log file, pthread_getcpuclockid, sync).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ meson.build                                   |  2 +-
+ src/gallium/auxiliary/driver_ddebug/dd_draw.c |  2 +-
+ src/util/compiler.h                           |  2 ++
+ src/util/detect_os.h                          |  8 ++++++++
+ src/util/log.c                                |  2 +-
+ src/util/memstream.c                          | 20 ++++++++++++++++---
+ src/util/memstream.h                          |  4 +++-
+ src/util/os_misc.c                            |  8 +++++++-
+ src/util/u_cpu_detect.c                       |  9 ++++++++-
+ src/util/u_dl.c                               |  3 +++
+ src/util/u_thread.c                           |  2 +-
+ 11 files changed, 52 insertions(+), 10 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 1eca91f..d913b59 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1205,7 +1205,7 @@ if cc.has_function('fmemopen')
+ endif
+ 
+ # TODO: this is very incomplete
+-if ['linux', 'cygwin', 'gnu', 'freebsd', 'gnu/kfreebsd', 'haiku', 'android', 'managarm'].contains(host_machine.system())
++if ['linux', 'cygwin', 'gnu', 'freebsd', 'gnu/kfreebsd', 'haiku', 'android', 'managarm', 'amigaos'].contains(host_machine.system())
+   pre_args += '-D_GNU_SOURCE'
+ elif host_machine.system() == 'sunos'
+   pre_args += '-D__EXTENSIONS__'
+diff --git a/src/gallium/auxiliary/driver_ddebug/dd_draw.c b/src/gallium/auxiliary/driver_ddebug/dd_draw.c
+index 36bf5b0..e7e77fe 100644
+--- a/src/gallium/auxiliary/driver_ddebug/dd_draw.c
++++ b/src/gallium/auxiliary/driver_ddebug/dd_draw.c
+@@ -737,7 +737,7 @@ dd_dump_call(FILE *f, struct dd_draw_state *state, struct dd_call *call)
+ static void
+ dd_kill_process(void)
+ {
+-#if DETECT_OS_POSIX
++#if DETECT_OS_POSIX && !DETECT_OS_AMIGAOS
+    sync();
+ #endif
+    fprintf(stderr, "dd: Aborting the process...\n");
+diff --git a/src/util/compiler.h b/src/util/compiler.h
+index ddd4cfb..e9df703 100644
+--- a/src/util/compiler.h
++++ b/src/util/compiler.h
+@@ -59,6 +59,8 @@
+ #elif defined(__APPLE__)
+ #include <CoreFoundation/CFByteOrder.h>
+ #define CPU_TO_LE32( x ) CFSwapInt32HostToLittle( x )
++#elif defined(__amigaos4__)
++#define CPU_TO_LE32( x ) __builtin_bswap32( x )
+ #elif defined(__OpenBSD__)
+ #include <sys/types.h>
+ #define CPU_TO_LE32( x ) htole32( x )
+diff --git a/src/util/detect_os.h b/src/util/detect_os.h
+index 7403724..1400230 100644
+--- a/src/util/detect_os.h
++++ b/src/util/detect_os.h
+@@ -86,6 +86,11 @@
+ #define DETECT_OS_POSIX 1
+ #endif
+ 
++#if defined(__amigaos4__)
++#define DETECT_OS_AMIGAOS 1
++#define DETECT_OS_POSIX 1
++#endif
++
+ #if defined(__managarm__)
+ #define DETECT_OS_MANAGARM 1
+ #define DETECT_OS_POSIX 1
+@@ -95,6 +100,9 @@
+ /*
+  * Make sure DETECT_OS_* are always defined, so that they can be used with #if
+  */
++#ifndef DETECT_OS_AMIGAOS
++#define DETECT_OS_AMIGAOS 0
++#endif
+ #ifndef DETECT_OS_ANDROID
+ #define DETECT_OS_ANDROID 0
+ #endif
+diff --git a/src/util/log.c b/src/util/log.c
+index b594a8f..99e5443 100644
+--- a/src/util/log.c
++++ b/src/util/log.c
+@@ -142,7 +142,7 @@ mesa_log_init_once(void)
+ 
+    mesa_log_file = stderr;
+ 
+-#if !DETECT_OS_WINDOWS
++#if !DETECT_OS_WINDOWS && !DETECT_OS_AMIGAOS
+    if (__normal_user()) {
+       FILE *fp = NULL;
+ 
+diff --git a/src/util/memstream.c b/src/util/memstream.c
+index bd909b7..7754648 100644
+--- a/src/util/memstream.c
++++ b/src/util/memstream.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "memstream.h"
++#include "util/detect_os.h"
+ 
+ #include <stdlib.h>
+ 
+@@ -40,6 +41,17 @@ u_memstream_open(struct u_memstream *mem, char **bufp, size_t *sizep)
+    mem->sizep = sizep;
+ 
+    return err == 0;
++#elif DETECT_OS_AMIGAOS
++   /* no open_memstream: a temporary file, read back into the buffer */
++   FILE *f = tmpfile();
++   if (f) {
++      *bufp = NULL;
++      *sizep = 0;
++      mem->f = f;
++      mem->bufp = bufp;
++      mem->sizep = sizep;
++   }
++   return f != NULL;
+ #elif defined(_WIN32)
+    bool success = false;
+ 
+@@ -70,7 +82,7 @@ u_memstream_open(struct u_memstream *mem, char **bufp, size_t *sizep)
+ #endif
+ }
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || DETECT_OS_AMIGAOS
+ static void
+ u_memstream_update_buffer(struct u_memstream *mem)
+ {
+@@ -94,8 +106,10 @@ u_memstream_close(struct u_memstream *mem)
+ {
+    FILE *const f = mem->f;
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || DETECT_OS_AMIGAOS
+    u_memstream_update_buffer(mem);
++#endif
++#ifdef _WIN32
+    remove(mem->temp);
+ #endif
+ 
+@@ -105,7 +119,7 @@ u_memstream_close(struct u_memstream *mem)
+ int
+ u_memstream_flush(struct u_memstream *mem)
+ {
+-#ifndef _WIN32
++#if !defined(_WIN32) && !DETECT_OS_AMIGAOS
+    return fflush(mem->f);
+ #else
+    u_memstream_update_buffer(mem);
+diff --git a/src/util/memstream.h b/src/util/memstream.h
+index 42f374c..63732bd 100644
+--- a/src/util/memstream.h
++++ b/src/util/memstream.h
+@@ -46,9 +46,11 @@ extern "C" {
+ struct u_memstream
+ {
+    FILE *f;
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__amigaos4__)
+    char **bufp;
+    size_t *sizep;
++#endif
++#ifdef _WIN32
+    char temp[PATH_MAX];
+ #endif
+ };
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+index ee2b790..cdc928f 100644
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -77,6 +77,9 @@
+ #elif DETECT_OS_FUCHSIA
+ #include <unistd.h>
+ #include <zircon/syscalls.h>
++#elif DETECT_OS_AMIGAOS
++#  include <unistd.h>
++#  include <proto/exec.h>
+ #else
+ #error unexpected platform in os_sysinfo.c
+ #endif
+@@ -355,7 +358,10 @@ os_set_option(const char *name, const char *value, bool override)
+ bool
+ os_get_total_physical_memory(uint64_t *size)
+ {
+-#if HAVE_SYSCONF
++#if DETECT_OS_AMIGAOS
++   *size = IExec->AvailMem(MEMF_TOTAL);
++   return true;
++#elif HAVE_SYSCONF
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+diff --git a/src/util/u_cpu_detect.c b/src/util/u_cpu_detect.c
+index 451881d..b412b10 100644
+--- a/src/util/u_cpu_detect.c
++++ b/src/util/u_cpu_detect.c
+@@ -120,7 +120,9 @@ static int has_cpuid(void);
+ #endif
+ 
+ 
+-#if DETECT_ARCH_PPC && !DETECT_OS_APPLE && !DETECT_OS_BSD && !DETECT_OS_LINUX
++#if DETECT_ARCH_PPC && DETECT_OS_AMIGAOS
++#include <proto/exec.h>
++#elif DETECT_ARCH_PPC && !DETECT_OS_APPLE && !DETECT_OS_BSD && !DETECT_OS_LINUX
+ static jmp_buf  __lv_powerpc_jmpbuf;
+ static volatile sig_atomic_t __lv_powerpc_canjump = 0;
+ 
+@@ -184,6 +186,11 @@ check_os_altivec_support(void)
+    util_cpu_caps.has_altivec = (hwcap >> 28) & 1;
+    if (!env_vsx || env_vsx[0] != '0')
+       util_cpu_caps.has_vsx  = (hwcap >>  7) & 1;
++#elif DETECT_OS_AMIGAOS
++   /* no SIGILL on AmigaOS: ask exec.library */
++   uint32 vector_unit = VECTORTYPE_NONE;
++   IExec->GetCPUInfoTags(GCIT_VectorUnit, &vector_unit, TAG_DONE);
++   util_cpu_caps.has_altivec = vector_unit == VECTORTYPE_ALTIVEC;
+ #else /* !DETECT_OS_APPLE && !DETECT_OS_BSD && !DETECT_OS_LINUX */
+    /* not on Apple/Darwin or Linux, do it the brute-force way */
+    /* this is borrowed from the libmpeg2 library */
+diff --git a/src/util/u_dl.c b/src/util/u_dl.c
+index 6d8b2b8..17aaa3b 100644
+--- a/src/util/u_dl.c
++++ b/src/util/u_dl.c
+@@ -31,6 +31,9 @@
+ 
+ #if DETECT_OS_POSIX_LITE
+ #include <dlfcn.h>
++#if DETECT_OS_AMIGAOS
++#include <unistd.h>
++#endif
+ #endif
+ #if DETECT_OS_WINDOWS
+ #include <windows.h>
+diff --git a/src/util/u_thread.c b/src/util/u_thread.c
+index 3a8785c..488ce4f 100644
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -150,7 +150,7 @@ util_set_thread_affinity(thrd_t thread,
+ int64_t
+ util_thread_get_time_nano(thrd_t thread)
+ {
+-#if defined(HAVE_PTHREAD) && !defined(__APPLE__) && !defined(__HAIKU__) && !defined(__managarm__)
++#if defined(HAVE_PTHREAD) && !defined(__APPLE__) && !defined(__HAIKU__) && !defined(__managarm__) && !defined(__amigaos4__)
+    struct timespec ts;
+    clockid_t cid;
+ 
+-- 
+2.53.0
+

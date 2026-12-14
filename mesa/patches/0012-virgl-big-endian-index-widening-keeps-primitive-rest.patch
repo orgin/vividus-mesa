@@ -1,0 +1,69 @@
+From 53d059ba6cfe7f26219b7e360f2b58f44958d601 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:17:13 +0100
+Subject: [PATCH 12/14] virgl: big-endian index widening keeps primitive
+ restart on GLES hosts; 16-bit indices in one load
+
+The 8- and 16-bit indices widened to 32 bits kept their restart value (0xFF, 0xFFFF). A GLES
+host restarts only at the index size's all-ones value (GL_PRIMITIVE_RESTART_FIXED_INDEX), which
+for 32-bit indices is 0xFFFFFFFF, so the widened restart was drawn as a vertex. Restart indices
+become 0xFFFFFFFF and the draw's restart_index with them (right on GL hosts too).
+
+Indices read from a buffer stored in the host's word order went byte by byte with address
+mangling (~20 instructions an index); an aligned 16-bit index is now one word load and a swap.
+---
+ src/gallium/drivers/virgl/virgl_context.c | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_context.c b/src/gallium/drivers/virgl/virgl_context.c
+index f7568c5..f84abbd 100644
+--- a/src/gallium/drivers/virgl/virgl_context.c
++++ b/src/gallium/drivers/virgl/virgl_context.c
+@@ -1102,14 +1102,29 @@ static void virgl_draw_vbo(struct pipe_context *ctx,
+             pipe_buffer_unmap(ctx, src_xfer);
+          return;
+       }
++      /* The widened restart index is 0xFFFFFFFF: GLES hosts restart only at the index size's
++       * all-ones value (GL_PRIMITIVE_RESTART_FIXED_INDEX), which for 32-bit indices is
++       * 0xFFFFFFFF, not the 8- or 16-bit restart value widened. ri is the value to replace
++       * (0xFFFFFFFF, which no widened index equals, when restart is off). */
++      const uint32_t ri = info.primitive_restart ? info.restart_index : 0xFFFFFFFFu;
+       if (!words_swapped && size == 2) {
+          const uint16_t *s16 = (const uint16_t *)(src + src_base);
+          for (unsigned i = 0; i < count; i++)
+-            dst[i] = s16[i];
++            dst[i] = s16[i] == ri ? 0xFFFFFFFFu : s16[i];
+       } else if (!words_swapped) {
+          const uint8_t *s8 = src + src_base;
+          for (unsigned i = 0; i < count; i++)
+-            dst[i] = s8[i];
++            dst[i] = s8[i] == ri ? 0xFFFFFFFFu : s8[i];
++      } else if (size == 2 && !(src_base & 1)) {
++         /* (src_base = start * 2 is always even; the test is a cheap guard) a 16-bit index in a
++          * word stored in the host's order: one word load (the word's bytes are the CPU's
++          * reversed), then the index's half, byte-swapped */
++         for (unsigned i = 0; i < count; i++) {
++            unsigned o = src_base + i * 2;
++            uint32_t w = *(const uint32_t *)(src + (o & ~3u));
++            uint32_t v = util_bswap16((uint16_t)(w >> ((o & 2) * 8)));
++            dst[i] = v == ri ? 0xFFFFFFFFu : v;
++         }
+       } else {
+          for (unsigned i = 0; i < count; i++) {
+             unsigned o = src_base + i * size;
+@@ -1119,9 +1134,11 @@ static void virgl_draw_vbo(struct pipe_context *ctx,
+                a = (a & ~3u) | (3 - (a & 3));
+                v = (v << 8) | src[a];
+             }
+-            dst[i] = v;                      /* the uploader's unmap swaps it */
++            dst[i] = v == ri ? 0xFFFFFFFFu : v; /* the uploader's unmap swaps it */
+          }
+       }
++      if (info.primitive_restart)
++         info.restart_index = 0xFFFFFFFFu;
+       if (src_xfer)
+          pipe_buffer_unmap(ctx, src_xfer);
+       draw0.count = count;
+-- 
+2.53.0
+

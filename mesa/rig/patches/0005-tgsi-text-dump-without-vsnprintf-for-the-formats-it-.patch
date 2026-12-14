@@ -1,0 +1,144 @@
+From 18c6b3c8cb853246a31a040842de5cc81daf6edc Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 00:33:11 +0100
+Subject: [PATCH 05/18] tgsi: text dump without vsnprintf for the formats it
+ uses
+
+virgl sends shaders to the host as TGSI text, printed one token per call. Each call went
+through vsnprintf, which in clib4 spends most of its time in the kernel. The formats the
+dump uses (%s, %c, %u, %d, 0x%x, 0x%08x, % 3u, plain text) are now formatted directly;
+anything else (floats without TGSI_DUMP_FLOAT_AS_HEX, 64-bit) still goes to vsnprintf.
+Output and truncation are byte-identical (checked against vsnprintf).
+
+A game's scene warm-up on the QEMU AmigaOne: 17-26 s per scene -> about 2 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/auxiliary/tgsi/tgsi_dump.c | 100 ++++++++++++++++++++++++-
+ 1 file changed, 99 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/auxiliary/tgsi/tgsi_dump.c b/src/gallium/auxiliary/tgsi/tgsi_dump.c
+index 9f5cedf..5b18fd5 100644
+--- a/src/gallium/auxiliary/tgsi/tgsi_dump.c
++++ b/src/gallium/auxiliary/tgsi/tgsi_dump.c
+@@ -28,6 +28,7 @@
+ #include <inttypes.h>
+ 
+ #include "util/u_debug.h"
++#include <string.h>
+ #include "util/u_string.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+@@ -718,11 +719,108 @@ struct str_dump_ctx
+    bool nospace;
+ };
+ 
++/* Appends len bytes like vsnprintf would (truncating and flagging nospace when full). */
++static void
++str_dump_append(struct str_dump_ctx *sctx, const char *text, int len)
++{
++   if (len >= sctx->left) {
++      sctx->nospace = true;
++      len = sctx->left > 0 ? sctx->left - 1 : 0;
++   }
++   memcpy(sctx->ptr, text, len);
++   sctx->ptr[len] = 0;
++   sctx->ptr += len;
++   sctx->left -= len;
++}
++
++static int
++str_dump_utoa(char *buf, unsigned v, unsigned base, int width, char pad)
++{
++   char tmp[16];
++   int n = 0;
++   do {
++      unsigned d = v % base;
++      tmp[n++] = d < 10 ? '0' + d : 'a' + d - 10;
++      v /= base;
++   } while (v);
++   int len = 0;
++   while (n + len < width)
++      buf[len++] = pad;
++   while (n)
++      buf[len++] = tmp[--n];
++   return len;
++}
++
++/* Text dumps print one token per call: the formats the dump uses are handled here,
++ * without vsnprintf (slow in some C libraries, e.g. on AmigaOS); anything else falls
++ * back to it. */
++static bool
++str_dump_fast(struct str_dump_ctx *sctx, const char *format, va_list ap)
++{
++   char buf[24];
++   int len;
++
++   if (format[0] == '%' && format[2] == 0) {
++      switch (format[1]) {
++      case 's': {
++         const char *str = va_arg(ap, const char *);
++         str_dump_append(sctx, str, strlen(str));
++         return true;
++      }
++      case 'c':
++         buf[0] = (char)va_arg(ap, int);
++         str_dump_append(sctx, buf, 1);
++         return true;
++      case 'u':
++         len = str_dump_utoa(buf, va_arg(ap, unsigned), 10, 0, ' ');
++         str_dump_append(sctx, buf, len);
++         return true;
++      case 'd': {
++         int v = va_arg(ap, int);
++         len = 0;
++         if (v < 0)
++            buf[len++] = '-';
++         len += str_dump_utoa(buf + len, v < 0 ? 0u - (unsigned)v : (unsigned)v, 10, 0, ' ');
++         str_dump_append(sctx, buf, len);
++         return true;
++      }
++      }
++      return false;
++   }
++   if (strcmp(format, "0x%x") == 0 || strcmp(format, "0x%08x") == 0) {
++      buf[0] = '0';
++      buf[1] = 'x';
++      len = 2 + str_dump_utoa(buf + 2, va_arg(ap, unsigned), 16, format[3] == '0' ? 8 : 0, '0');
++      str_dump_append(sctx, buf, len);
++      return true;
++   }
++   if (strcmp(format, "% 3u") == 0) {
++      len = str_dump_utoa(buf, va_arg(ap, unsigned), 10, 3, ' ');
++      str_dump_append(sctx, buf, len);
++      return true;
++   }
++   if (!strchr(format, '%')) {
++      str_dump_append(sctx, format, strlen(format));
++      return true;
++   }
++   return false;
++}
++
+ static void
+ str_dump_ctx_printf(struct dump_ctx *ctx, const char *format, ...)
+ {
+    struct str_dump_ctx *sctx = (struct str_dump_ctx *)ctx;
+-   
++
++   if (!sctx->nospace) {
++      va_list fast;
++      bool done;
++      va_start(fast, format);
++      done = str_dump_fast(sctx, format, fast);
++      va_end(fast);
++      if (done)
++         return;
++   }
++
+    if (!sctx->nospace) {
+       int written;
+       va_list ap;
+-- 
+2.53.0
+

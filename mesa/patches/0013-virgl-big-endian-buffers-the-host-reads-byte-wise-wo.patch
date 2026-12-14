@@ -1,0 +1,93 @@
+From badc61940d82c171571ceaaedf211a207077ed3b Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:17:38 +0100
+Subject: [PATCH 13/14] virgl: big-endian buffers the host reads byte-wise:
+ word formats only, misaligned copies on the CPU
+
+Buffers are swapped in 32-bit words on big-endian CPUs. That is exact for data the host reads
+in 32-bit units, but a texture or image buffer in an 8- or 16-bit texel format (and st's PBO
+uploads and downloads, which use them) saw each word's bytes reversed (RGBA8 arrived as
+ABGR), and a buffer copy whose ends were not word-aligned moved host-order bytes into other
+CPU positions.
+
+- virgl_is_format_supported: on big-endian, PIPE_BUFFER sampler views and images only in
+  formats whose units are whole words (virgl_vertex_format_host_order); st then takes its CPU
+  paths, which are exact.
+- virgl_resource_copy_region: on big-endian, buffer copies with a start or size that is not a
+  multiple of 4: a whole odd-sized buffer (word-aligned starts, ending at the destination end)
+  with the width rounded up (the extra bytes land in the padding); others read into memory and
+  written back (the maps swap; a source and destination map of one buffer could share a word).
+
+st asks virgl_is_format_supported only for its own buffer texels (glGetTexImage of an emulated
+compressed texture into a PBO; virgl has no transfer modes, so st's PBO uploads and ReadPixels
+are not used). A program's own texture or image buffer in an 8- or 16-bit format is not asked
+about and stays a known limit.
+---
+ src/gallium/drivers/virgl/virgl_context.c | 28 +++++++++++++++++++++++
+ src/gallium/drivers/virgl/virgl_screen.c  | 11 +++++++++
+ 2 files changed, 39 insertions(+)
+
+diff --git a/src/gallium/drivers/virgl/virgl_context.c b/src/gallium/drivers/virgl/virgl_context.c
+index f84abbd..1b3334c 100644
+--- a/src/gallium/drivers/virgl/virgl_context.c
++++ b/src/gallium/drivers/virgl/virgl_context.c
+@@ -1431,6 +1431,34 @@ static void virgl_resource_copy_region(struct pipe_context *ctx,
+    struct virgl_resource *dres = virgl_resource(dst);
+    struct virgl_resource *sres = virgl_resource(src);
+ 
++#if UTIL_ARCH_BIG_ENDIAN
++   /* Buffers are swapped in 32-bit words (virgl_endian.h): the host copies host-order bytes,
++    * which hold other CPU positions unless both ends start and end on whole words. */
++   if (dres->b.target == PIPE_BUFFER && ((dstx | src_box->x | src_box->width) & 3)) {
++      /* Word-aligned starts with the copy ending at the destination's end (a whole odd-sized
++       * buffer): the width rounded up to a word is exact, the extra bytes land in the
++       * destination's padding (buffers are made align(width0, 4) long). */
++      if (!((dstx | src_box->x) & 3) && dstx + src_box->width == dst->width0) {
++         struct pipe_box box = *src_box;
++         box.width = align(box.width, 4);
++         util_range_add(&dres->b, &dres->valid_buffer_range, dstx, dstx + src_box->width);
++         virgl_resource_dirty(dres, dst_level);
++         virgl_encode_resource_copy_region(vctx, dres, dst_level, dstx, dsty, dstz, sres, src_level, &box);
++         return;
++      }
++      /* Others through the CPU, bounced through memory: the maps swap to and from the CPU's
++       * order, and a source and destination map of the same buffer could share a word and
++       * swap it twice. */
++      void *tmp = malloc(src_box->width);
++      if (tmp) {
++         pipe_buffer_read(ctx, src, src_box->x, src_box->width, tmp);
++         pipe_buffer_write(ctx, dst, dstx, src_box->width, tmp);
++         free(tmp);
++      }
++      return;
++   }
++#endif
++
+    if (dres->b.target == PIPE_BUFFER)
+       util_range_add(&dres->b, &dres->valid_buffer_range, dstx, dstx + src_box->width);
+    virgl_resource_dirty(dres, dst_level);
+diff --git a/src/gallium/drivers/virgl/virgl_screen.c b/src/gallium/drivers/virgl/virgl_screen.c
+index 2982eb6..97a89e7 100644
+--- a/src/gallium/drivers/virgl/virgl_screen.c
++++ b/src/gallium/drivers/virgl/virgl_screen.c
+@@ -678,6 +678,17 @@ virgl_is_format_supported( struct pipe_screen *screen,
+    if (util_format_is_compressed(format) && target == PIPE_BUFFER)
+       return false;
+ 
++   /* big-endian: buffers are swapped in 32-bit words (virgl_endian.h), so a buffer the host
++    * reads as 8- or 16-bit texels would see each word's bytes reversed. st asks this before
++    * using a buffer as texels for its own paths (glGetTexImage of an emulated compressed
++    * texture into a PBO; virgl has no transfer modes, so st's PBO uploads and ReadPixels are
++    * not used): refused, st takes its CPU path, which is exact. A program's own texture or image
++    * buffer in such a format is not asked about and stays a known limit (mesa/README.md,
++    * resource contents). */
++   if (target == PIPE_BUFFER && (bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE)) &&
++       !virgl_vertex_format_host_order(format))
++      return false;
++
+    /* Allow 3-comp 32 bit textures only for TBOs (needed for ARB_tbo_rgb32) */
+    if ((format == PIPE_FORMAT_R32G32B32_FLOAT ||
+        format == PIPE_FORMAT_R32G32B32_SINT ||
+-- 
+2.53.0
+

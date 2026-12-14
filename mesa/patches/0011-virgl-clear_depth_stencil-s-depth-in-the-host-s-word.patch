@@ -1,0 +1,37 @@
+From b9c8952ea77b56e1f516b20b9211f16a2573640c Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:16:43 +0100
+Subject: [PATCH 11/14] virgl: clear_depth_stencil's depth in the host's word
+ order on big-endian CPUs
+
+virgl_clear_depth_stencil copied the depth double into color.ui[0..1] with memcpy; each word
+then goes little-endian, so on a big-endian CPU the high word came first and 1.0 arrived as
+~5e-315 (reached through glClearTexImage on a depth texture when the host has no
+VIRGL_CAP_CLEAR_TEXTURE). Split the double into its low and high words explicitly: the same
+bytes as before on little-endian CPUs.
+---
+ src/gallium/drivers/virgl/virgl_context.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_context.c b/src/gallium/drivers/virgl/virgl_context.c
+index d5fef76..f7568c5 100644
+--- a/src/gallium/drivers/virgl/virgl_context.c
++++ b/src/gallium/drivers/virgl/virgl_context.c
+@@ -959,7 +959,13 @@ static void virgl_clear_depth_stencil(struct pipe_context *ctx,
+    struct virgl_context *vctx = virgl_context(ctx);
+ 
+    union pipe_color_union color;
+-   memcpy(color.ui, &depth, sizeof(double));
++   /* The host reads the depth as a double from ui[0..1] in its own (little-endian) order, and
++    * each command word is sent little-endian: the double's low word goes first, on either CPU
++    * byte order (a plain memcpy put the high word first on big-endian CPUs). */
++   uint64_t depth_bits;
++   memcpy(&depth_bits, &depth, sizeof(depth_bits));
++   color.ui[0] = (uint32_t)depth_bits;
++   color.ui[1] = (uint32_t)(depth_bits >> 32);
+    color.ui[3] = stencil;
+ 
+    uint32_t dst_handle = find_cbuf_handle (&vctx->framebuffer, dst);
+-- 
+2.53.0
+

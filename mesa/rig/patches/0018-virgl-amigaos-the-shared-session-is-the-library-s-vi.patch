@@ -1,0 +1,32 @@
+From d43a468a381081d49b58ba1d7b4b0d5ba42fb984 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:38:10 +0100
+Subject: [PATCH 18/18] virgl/amigaos: the shared session is the library's
+ (vividus.library 1.29 SetSessionOwner)
+
+vividus.library 1.29 closes sessions whose owner process has ended when its host contexts run
+out. The winsys keeps one session for every program that uses mesa.library, opened by
+whichever program came first; it is marked as the library's so that it is never closed for its
+first program's end.
+---
+ src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+index 06b2647..946930d 100644
+--- a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
++++ b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+@@ -811,6 +811,10 @@ virgl_amigaos_winsys_create(void)
+       goto fail;
+    aws->async_present = aws->lib->lib_Version > 1 ||
+                         (aws->lib->lib_Version == 1 && aws->lib->lib_Revision >= 3);
++   /* vividus.library 1.29: the session is this library's, for every program that uses it: never
++    * closed as an ended program's (the library reclaims those when its contexts run out) */
++   if (aws->lib->lib_Version > 1 || (aws->lib->lib_Version == 1 && aws->lib->lib_Revision >= 29))
++      aws->iface->SetSessionOwner(aws->session, NULL);
+    if (aws->iface->GetParam(aws->session, VGPU_PARAM_3D_FEATURES, &value) != VGPU_OK || !value)
+       goto fail;
+    if (aws->iface->CreateContext(aws->session, "mesa", &ctx) != VGPU_OK)
+-- 
+2.53.0
+

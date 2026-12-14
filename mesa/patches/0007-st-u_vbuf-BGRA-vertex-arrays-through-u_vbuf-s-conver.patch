@@ -1,0 +1,65 @@
+From 4cbc0e3c7bb9a700470f53fcfce89ab8f77d6d37 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:56:58 +0100
+Subject: [PATCH 07/10] st, u_vbuf: BGRA vertex arrays through u_vbuf's
+ conversion
+
+A driver that cannot fetch B8G8R8A8_UNORM vertex data had no EXT_vertex_array_bgra, which
+keeps desktop GL at 3.1 (core and compatibility). When u_vbuf converts every draw's vertex
+data anyway (fallback_always), it can convert BGRA too: u_vbuf gets a B8G8R8A8_UNORM ->
+R32G32B32A32_FLOAT fallback, and st enables the extension in that case.
+
+virgl on big-endian CPUs is such a driver: it reports only the vertex formats that survive
+its 32-bit byte swapping, so u_vbuf converts the 8-bit ones.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/auxiliary/util/u_vbuf.c    |  1 +
+ src/mesa/state_tracker/st_extensions.c | 12 ++++++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/src/gallium/auxiliary/util/u_vbuf.c b/src/gallium/auxiliary/util/u_vbuf.c
+index 882f683..ccf8d9d 100644
+--- a/src/gallium/auxiliary/util/u_vbuf.c
++++ b/src/gallium/auxiliary/util/u_vbuf.c
+@@ -262,6 +262,7 @@ static const struct {
+    { PIPE_FORMAT_R8G8_UNORM,           PIPE_FORMAT_R32G32_FLOAT },
+    { PIPE_FORMAT_R8G8B8_UNORM,         PIPE_FORMAT_R32G32B32_FLOAT },
+    { PIPE_FORMAT_R8G8B8A8_UNORM,       PIPE_FORMAT_R32G32B32A32_FLOAT },
++   { PIPE_FORMAT_B8G8R8A8_UNORM,       PIPE_FORMAT_R32G32B32A32_FLOAT },
+    { PIPE_FORMAT_R8_SNORM,             PIPE_FORMAT_R32_FLOAT },
+    { PIPE_FORMAT_R8G8_SNORM,           PIPE_FORMAT_R32G32_FLOAT },
+    { PIPE_FORMAT_R8G8B8_SNORM,         PIPE_FORMAT_R32G32B32_FLOAT },
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index 7dde5cb..53305ca 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -40,6 +40,7 @@
+ #include "pipe/p_screen.h"
+ #include "tgsi/tgsi_from_mesa.h"
+ #include "util/u_math.h"
++#include "util/u_vbuf.h"
+ #include "util/u_memory.h"
+ 
+ #include "st_context.h"
+@@ -1195,6 +1196,17 @@ void st_init_extensions(struct pipe_screen *screen,
+                           ARRAY_SIZE(vertex_mapping), PIPE_BUFFER,
+                           PIPE_BIND_VERTEX_BUFFER);
+ 
++   /* BGRA vertex arrays also work when the driver cannot fetch them but u_vbuf converts
++    * every draw's vertex data anyway (virgl on big-endian CPUs reports only vertex formats
++    * that survive its 32-bit byte swapping). Without them, GL 3.2 and later are off. */
++   if (!extensions->EXT_vertex_array_bgra) {
++      struct u_vbuf_caps vbuf_caps;
++      u_vbuf_get_caps(screen, &vbuf_caps, false);
++      if (vbuf_caps.fallback_always &&
++          vbuf_caps.format_translation[PIPE_FORMAT_B8G8R8A8_UNORM] != PIPE_FORMAT_B8G8R8A8_UNORM)
++         extensions->EXT_vertex_array_bgra = GL_TRUE;
++   }
++
+    /* Figure out GLSL support and set GLSLVersion to it. */
+    consts->GLSLVersion = screen->caps.glsl_feature_level;
+    consts->GLSLVersionCompat =
+-- 
+2.53.0
+

@@ -1,0 +1,107 @@
+From 89aab7b64a9d28bffe26a959dabf8c80d6cc908b Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:32:34 +0100
+Subject: [PATCH 16/18] util: the AmigaOS shader cache names its directory in
+ full and counts what is on disk
+
+PROGDIR: was kept as it was, and is each caller's own: programs that used the cache after
+the one that created it (a library that keeps one screen for all of them) wrote beside
+themselves, or nowhere when their directory was read-only. The program's directory is now
+named in full when the cache is made. The cache's size count started at 0 in each program, so
+its size limit never applied across runs and the directory grew without bound: it now starts
+at the size of the files already there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/util/disk_cache_os.c | 53 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 02aee0b..b38ba6c 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -98,6 +98,9 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ #include <unistd.h>
+ #include "utime.h"
+ 
++#if defined(__amigaos4__)
++#include <proto/dos.h>
++#endif
+ #include "util/blob.h"
+ #include "util/crc32.h"
+ #include "util/u_debug.h"
+@@ -952,9 +955,16 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+ 
+ #if defined(__amigaos4__)
+    /* No HOME on AmigaOS: by default the cache lives beside the program, as in kas1e's
+-    * mesa.library (PROGDIR:mesa_shader_cache). */
++    * mesa.library (PROGDIR:mesa_shader_cache). The program's directory is named in full
++    * here: PROGDIR: is each caller's own, while the cache may be used by other programs
++    * later (a library that keeps one screen for all of them). */
+    if (path == NULL) {
+-      path = concatenate_and_mkdir(mem_ctx, "PROGDIR:", cache_dir_name, mkdir);
++      char prog[512];
++      const char *base = "PROGDIR:";
++      BPTR pd = IDOS->GetProgramDir();
++      if (pd && IDOS->NameFromLock(pd, prog, sizeof(prog)))
++         base = prog;
++      path = concatenate_and_mkdir(mem_ctx, base, cache_dir_name, mkdir);
+       if (!path)
+          return NULL;
+    }
+@@ -1135,6 +1145,42 @@ disk_cache_touch_cache_user_marker(char *path)
+    free(marker_path);
+ }
+ 
++#if defined(__amigaos4__)
++/* The size of the cache files already in the directory (path/xx/rest), as the cache counts
++ * them (whole blocks), so that the size limit sees what earlier runs wrote. */
++static uint64_t
++os4_cache_dir_size(const char *path)
++{
++   uint64_t total = 0;
++   DIR *d = opendir(path);
++   if (!d)
++      return 0;
++   struct dirent *e;
++   while ((e = readdir(d)) != NULL) {
++      if (e->d_name[0] == '.' || strlen(e->d_name) != 2)
++         continue;
++      char sub[1024];
++      snprintf(sub, sizeof(sub), "%s/%s", path, e->d_name);
++      DIR *sd = opendir(sub);
++      if (!sd)
++         continue;
++      struct dirent *f;
++      while ((f = readdir(sd)) != NULL) {
++         char file[1300];
++         struct stat sb;
++         if (f->d_name[0] == '.')
++            continue;
++         snprintf(file, sizeof(file), "%s/%s", sub, f->d_name);
++         if (stat(file, &sb) == 0 && S_ISREG(sb.st_mode))
++            total += (uint64_t)sb.st_blocks * 512;
++      }
++      closedir(sd);
++   }
++   closedir(d);
++   return total;
++}
++#endif
++
+ bool
+ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+ {
+@@ -1149,6 +1195,9 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+    cache->index_mmap_size = mem_size;
+    cache->size = (p_atomic_uint64_t *) cache->index_mmap;
+    cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
++   /* the count starts at what is on disk already (it started at 0 in each program, so the
++    * size limit never applied across runs and the directory grew without bound) */
++   cache->size->value = os4_cache_dir_size(cache->path);
+    return true;
+ #endif
+    int fd = -1;
+-- 
+2.53.0
+

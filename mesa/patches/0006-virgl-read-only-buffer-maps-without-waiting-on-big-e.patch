@@ -1,0 +1,73 @@
+From 070f46e5be735b0936eb9afc5b643063c83629b0 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 00:51:41 +0100
+Subject: [PATCH] virgl: read-only buffer maps without waiting on big-endian
+ CPUs
+
+A read-only map of a buffer the GPU never wrote (clean) now gets a copy of the guest's
+data in the CPU's order: no wait for the GPU, and the guest copy is not swapped in place
+and back. u_vbuf maps vertex and index buffers like this on every draw that needs a
+format conversion; before, each such draw waited for the GPU to finish with the buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/virgl/virgl_resource.c | 21 +++++++++++++++++++++
+ src/gallium/drivers/virgl/virgl_resource.h |  3 +++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/src/gallium/drivers/virgl/virgl_resource.c b/src/gallium/drivers/virgl/virgl_resource.c
+index 551c101..f1b2eff 100644
+--- a/src/gallium/drivers/virgl/virgl_resource.c
++++ b/src/gallium/drivers/virgl/virgl_resource.c
+@@ -535,6 +535,26 @@ virgl_resource_transfer_map(struct pipe_context *ctx,
+    trans = virgl_resource_create_transfer(vctx, resource,
+                                           &vres->metadata, level, usage, &map_box);
+ 
++#if UTIL_ARCH_BIG_ENDIAN
++   /* A read-only map of a buffer the GPU never wrote: the guest copy already holds the
++    * contents (in the host's order) and nothing will change it, so there is no need to wait
++    * for the GPU, nor to swap the guest copy in place (and back). The caller gets a copy in
++    * the CPU's order. (u_vbuf maps vertex and index buffers like this on every draw.) */
++   if (resource->target == PIPE_BUFFER && (usage & PIPE_MAP_READ) &&
++       !(usage & (PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT)) &&
++       (vres->clean_mask & 1) && !vres->use_staging) {
++      uint8_t *src = vws->resource_map(vws, vres->hw_res);
++      void *copy = src ? malloc(map_box.width) : NULL;
++      if (copy) {
++         memcpy(copy, src + map_box.x, map_box.width);
++         virgl_swap_units(copy, 4, map_box.width / 4);
++         trans->ro_copy = copy;
++         *transfer = &trans->base;
++         return (uint8_t *)copy + swap_delta;
++      }
++   }
++#endif
++
+    map_type = virgl_resource_transfer_prepare(vctx, trans, is_blob);
+    switch (map_type) {
+    case VIRGL_TRANSFER_MAP_REALLOC:
+@@ -1120,6 +1140,7 @@ void virgl_resource_destroy_transfer(struct virgl_context *vctx,
+ {
+    struct virgl_winsys *vws = virgl_screen(vctx->base.screen)->vws;
+ 
++   free(trans->ro_copy);
+    vws->resource_reference(vws, &trans->copy_src_hw_res, NULL);
+ 
+    util_range_destroy(&trans->range);
+diff --git a/src/gallium/drivers/virgl/virgl_resource.h b/src/gallium/drivers/virgl/virgl_resource.h
+index d2cc63d..44d0754 100644
+--- a/src/gallium/drivers/virgl/virgl_resource.h
++++ b/src/gallium/drivers/virgl/virgl_resource.h
+@@ -106,6 +106,9 @@ struct virgl_transfer {
+    void *swap_ptr;
+    unsigned swap_unit;
+    uint32_t swap_delta;
++   /* big-endian CPUs: a read-only map of a buffer the GPU never wrote gets this copy in CPU
++    * order instead (freed at unmap); the guest copy is not touched */
++   void *ro_copy;
+ };
+ 
+ void virgl_transfer_to_host_order(struct virgl_transfer *trans);
+-- 
+2.53.0
+

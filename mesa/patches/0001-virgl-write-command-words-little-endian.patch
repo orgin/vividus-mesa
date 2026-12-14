@@ -1,0 +1,67 @@
+From 8bdceba611b869855e869bc198cef892ccc3277e Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 22:09:58 +0100
+Subject: [PATCH 1/4] virgl: write command words little-endian
+
+The host (virglrenderer) reads the command stream as little-endian 32-bit
+words. virgl_encoder_write_dword() stored native words and
+virgl_encoder_write_qword() a native memcpy, so on a big-endian CPU every
+command came out byte-swapped. Store both little-endian (no change on
+little-endian CPUs) and add virgl_encoder_write_raw_dword() for data that
+is already in the host's order.
+
+Blocks (virgl_encoder_write_block: shader text, strings) are bytes and stay
+as they are.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/virgl/virgl_encode.h | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_encode.h b/src/gallium/drivers/virgl/virgl_encode.h
+index 627ba44..9f1b8a6 100644
+--- a/src/gallium/drivers/virgl/virgl_encode.h
++++ b/src/gallium/drivers/virgl/virgl_encode.h
+@@ -25,6 +25,7 @@
+ 
+ #include "pipe/p_defines.h"
+ #include "pipe/p_state.h"
++#include "util/u_math.h"
+ 
+ #include "virgl_winsys.h"
+ #include "virtio-gpu/virgl_protocol.h"
+@@ -47,17 +48,28 @@ struct virgl_indexbuf {
+    const void *user_buffer;  /**< pointer to a user buffer if buffer == NULL */
+ };
+ 
++/* The host reads the command stream as little-endian 32-bit words. */
+ static inline void virgl_encoder_write_dword(struct virgl_cmd_buf *state,
+                                             uint32_t dword)
+ {
+-   state->buf[state->cdw++] = dword;
++   state->buf[state->cdw++] = util_cpu_to_le32(dword);
+ }
+ 
++/* A 64-bit value as two words, low word first (the layout a little-endian
++ * memcpy produces). */
+ static inline void virgl_encoder_write_qword(struct virgl_cmd_buf *state,
+                                             uint64_t qword)
+ {
+-   memcpy(state->buf + state->cdw, &qword, sizeof(uint64_t));
+-   state->cdw += 2;
++   state->buf[state->cdw++] = util_cpu_to_le32((uint32_t)qword);
++   state->buf[state->cdw++] = util_cpu_to_le32((uint32_t)(qword >> 32));
++}
++
++/* Data that is already in the host's byte order (bytes, or values already
++ * converted): copied as is. */
++static inline void virgl_encoder_write_raw_dword(struct virgl_cmd_buf *state,
++                                                uint32_t raw)
++{
++   state->buf[state->cdw++] = raw;
+ }
+ 
+ static inline void virgl_encoder_write_block(struct virgl_cmd_buf *state,
+-- 
+2.53.0
+

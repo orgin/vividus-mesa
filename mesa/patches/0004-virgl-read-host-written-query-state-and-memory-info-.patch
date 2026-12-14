@@ -1,0 +1,80 @@
+From 2c7de3eac0efa1451a585ca4948d4cb4103e7dfc Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 22:09:59 +0100
+Subject: [PATCH 4/4] virgl: read host-written query state and memory info as
+ little-endian
+
+The host writes struct virgl_host_query_state (query state, 64-bit
+result) and struct virgl_memory_info into guest buffers in its byte order.
+Convert when reading them, and write VIRGL_QUERY_STATE_WAIT_HOST in the
+host's order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/virgl/virgl_query.c  | 9 +++++----
+ src/gallium/drivers/virgl/virgl_screen.c | 7 +++++++
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_query.c b/src/gallium/drivers/virgl/virgl_query.c
+index 2aeafc0..9450a0e 100644
+--- a/src/gallium/drivers/virgl/virgl_query.c
++++ b/src/gallium/drivers/virgl/virgl_query.c
+@@ -24,6 +24,7 @@
+ #include "util/u_memory.h"
+ #include "util/u_inlines.h"
+ #include "virgl_context.h"
++#include "util/u_math.h"
+ #include "virgl_encode.h"
+ #include "virtio-gpu/virgl_protocol.h"
+ #include "virgl_resource.h"
+@@ -208,7 +209,7 @@ static bool virgl_end_query(struct pipe_context *ctx,
+    if (!host_state)
+       return false;
+ 
+-   host_state->query_state = VIRGL_QUERY_STATE_WAIT_HOST;
++   host_state->query_state = util_cpu_to_le32(VIRGL_QUERY_STATE_WAIT_HOST);
+    query->ready = false;
+ 
+    virgl_encoder_end_query(vctx, query->handle);
+@@ -256,7 +257,7 @@ static bool virgl_get_query_result(struct pipe_context *ctx,
+        * coherent, and transfers are unsynchronized.  We have to repeatedly
+        * transfer until we get the result back.
+        */
+-      while (host_state->query_state != VIRGL_QUERY_STATE_DONE) {
++      while (util_le32_to_cpu(host_state->query_state) != VIRGL_QUERY_STATE_DONE) {
+          debug_printf("VIRGL: get_query_result is forced blocking\n");
+ 
+          if (transfer) {
+@@ -270,9 +271,9 @@ static bool virgl_get_query_result(struct pipe_context *ctx,
+       }
+ 
+       if (query->result_size == 8)
+-         query->result = host_state->result;
++         query->result = util_le64_to_cpu(host_state->result);
+       else
+-         query->result = (uint32_t) host_state->result;
++         query->result = (uint32_t) util_le64_to_cpu(host_state->result);
+ 
+       if (transfer)
+          pipe_buffer_unmap(ctx, transfer);
+diff --git a/src/gallium/drivers/virgl/virgl_screen.c b/src/gallium/drivers/virgl/virgl_screen.c
+index 1e0b7cb..ce88a71 100644
+--- a/src/gallium/drivers/virgl/virgl_screen.c
++++ b/src/gallium/drivers/virgl/virgl_screen.c
+@@ -880,6 +880,13 @@ static void virgl_query_memory_info(struct pipe_screen *screen, struct pipe_memo
+    ctx->flush(ctx, NULL, 0);
+    vscreen->vws->resource_wait(vscreen->vws, res->hw_res);
+    pipe_buffer_read(ctx, &res->b, 0, sizeof(struct virgl_memory_info), &virgl_info);
++   /* written by the host: little-endian 32-bit fields */
++   virgl_info.total_device_memory = util_le32_to_cpu(virgl_info.total_device_memory);
++   virgl_info.avail_device_memory = util_le32_to_cpu(virgl_info.avail_device_memory);
++   virgl_info.total_staging_memory = util_le32_to_cpu(virgl_info.total_staging_memory);
++   virgl_info.avail_staging_memory = util_le32_to_cpu(virgl_info.avail_staging_memory);
++   virgl_info.device_memory_evicted = util_le32_to_cpu(virgl_info.device_memory_evicted);
++   virgl_info.nr_device_memory_evictions = util_le32_to_cpu(virgl_info.nr_device_memory_evictions);
+ 
+    info->avail_device_memory = virgl_info.avail_device_memory;
+    info->avail_staging_memory = virgl_info.avail_staging_memory;
+-- 
+2.53.0
+

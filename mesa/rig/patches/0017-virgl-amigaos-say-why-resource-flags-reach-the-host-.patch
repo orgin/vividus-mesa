@@ -1,0 +1,32 @@
+From c00a900880ed3016097801329a8a0d84bb91e8ff Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:32:19 +0100
+Subject: [PATCH 17/18] virgl/amigaos: say why resource flags reach the host as
+ 0
+
+Reviewed before commit (comment only).
+---
+ src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+index 3c95088..06b2647 100644
+--- a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
++++ b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+@@ -187,6 +187,13 @@ virgl_amigaos_winsys_resource_create(struct virgl_winsys *vws,
+    struct virgl_resource_params params = { .size = size,
+                                            .bind = bind,
+                                            .format = format,
++                                           /* the host gets no resource flags: virgl passes only
++                                            * PERSISTENT/COHERENT, which need blob resources this
++                                            * winsys does not make; resource_cache_create sets
++                                            * res->flags afterwards, and its cache entries are made
++                                            * with 0 but looked up with the real flags (harmless while
++                                            * supports_coherent is 0). So VIRGL_RESOURCE_Y_0_TOP never
++                                            * reaches vividus.library from here. */
+                                            .flags = 0,
+                                            .nr_samples = nr_samples,
+                                            .width = width,
+-- 
+2.53.0
+

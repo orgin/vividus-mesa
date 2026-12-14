@@ -1,0 +1,68 @@
+From 699da9fb06deebb5460c66e7e051c169df76c7c1 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:30:15 +0100
+Subject: [PATCH 10/10] virgl: query results read through a buffer map are in
+ the CPU's order
+
+When an older host does not fence GET_QUERY_RESULT, the result is read again through
+pipe_buffer_map, which gives the CPU's order (on big-endian CPUs each 32-bit word is swapped,
+so a 64-bit value has its low word first). The state and the result were swapped once more
+as if they came from the guest copy: the wait never saw DONE and the result was wrong.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/virgl/virgl_query.c | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_query.c b/src/gallium/drivers/virgl/virgl_query.c
+index 9450a0e..a97d798 100644
+--- a/src/gallium/drivers/virgl/virgl_query.c
++++ b/src/gallium/drivers/virgl/virgl_query.c
+@@ -250,6 +250,9 @@ static bool virgl_get_query_result(struct pipe_context *ctx,
+          return false;
+ 
+       host_state = vs->vws->resource_map(vs->vws, query->buf->hw_res);
++      /* the guest copy holds the host's order; a buffer map gives the CPU's order (32-bit
++       * words; on big-endian CPUs a 64-bit value then has its low word first) */
++      bool cpu_order = false;
+ 
+       /* The resource is idle and the result should be available at this point,
+        * unless we are dealing with an older host.  In that case,
+@@ -257,7 +260,8 @@ static bool virgl_get_query_result(struct pipe_context *ctx,
+        * coherent, and transfers are unsynchronized.  We have to repeatedly
+        * transfer until we get the result back.
+        */
+-      while (util_le32_to_cpu(host_state->query_state) != VIRGL_QUERY_STATE_DONE) {
++      while ((cpu_order ? host_state->query_state : util_le32_to_cpu(host_state->query_state)) !=
++             VIRGL_QUERY_STATE_DONE) {
+          debug_printf("VIRGL: get_query_result is forced blocking\n");
+ 
+          if (transfer) {
+@@ -268,12 +272,22 @@ static bool virgl_get_query_result(struct pipe_context *ctx,
+ 
+          host_state = pipe_buffer_map(ctx, &query->buf->b,
+                PIPE_MAP_READ, &transfer);
++         cpu_order = true;
+       }
+ 
++      uint64_t result;
++      if (!cpu_order) {
++         result = util_le64_to_cpu(host_state->result);
++      } else if (UTIL_ARCH_BIG_ENDIAN) {
++         volatile uint32_t *w = (volatile uint32_t *)&host_state->result;
++         result = (uint64_t)w[1] << 32 | w[0];
++      } else {
++         result = host_state->result;
++      }
+       if (query->result_size == 8)
+-         query->result = util_le64_to_cpu(host_state->result);
++         query->result = result;
+       else
+-         query->result = (uint32_t) util_le64_to_cpu(host_state->result);
++         query->result = (uint32_t) result;
+ 
+       if (transfer)
+          pipe_buffer_unmap(ctx, transfer);
+-- 
+2.53.0
+

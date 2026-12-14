@@ -1,0 +1,47 @@
+From e3eb4eccb8fdc1df6f37ad02195b65a24b77557f Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 06:14:56 +0100
+Subject: [PATCH 14/18] amigaos: a resized window gets textures of its new size
+
+The frontend bumped the drawable's stamp when the window's size changed, but
+the state tracker reads the stamp only when it validates the framebuffer: at
+make-current or when the framebuffer state is dirty. A program that stays
+current never got there and kept presenting textures of the old size (old-minus-new
+rows of black at the top, the picture over the window's bottom border). The
+current context's framebuffer state is now made dirty too.
+---
+ src/gallium/frontends/amigaos/amigaos_mesa.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.c b/src/gallium/frontends/amigaos/amigaos_mesa.c
+index 7b19321..ecda46c 100644
+--- a/src/gallium/frontends/amigaos/amigaos_mesa.c
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.c
+@@ -217,14 +217,22 @@ drawable_size(MesaDrawable d, unsigned *w, unsigned *h)
+    }
+ }
+ 
+-/* Make the state tracker revalidate when the size changed */
++/* Make the state tracker revalidate when the size changed. It reads the stamp only when it
++ * validates the framebuffer: at make-current, or when the framebuffer state is dirty. A program
++ * that stays current never got there and kept presenting textures of the old size after a resize
++ * (old-minus-new rows of black at the top, the picture over the bottom border), so the framebuffer
++ * state of the context drawing into it is made dirty too, as the xlib, wgl and drisw frontends do
++ * after every swap. */
+ static void
+ drawable_check_size(MesaDrawable d)
+ {
+    unsigned w, h;
+    drawable_size(d, &w, &h);
+-   if (w != d->width || h != d->height)
++   if (w != d->width || h != d->height) {
+       p_atomic_inc(&d->base.stamp);
++      if (current && (current->draw == d || current->read == d))
++         st_context_invalidate_state(current->st, ST_INVALIDATE_FB_STATE);
++   }
+ }
+ 
+ static bool
+-- 
+2.53.0
+

@@ -1,0 +1,37 @@
+From bbdff4a41fe34960bdcfddc811a08170c96a5d49 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 19:43:01 +0100
+Subject: [PATCH 08/18] rig: allocator counts in the MESA_RIG_STATS output
+
+mesa.library's rig_mem_stats() (a weak reference, absent in the statically linked test
+programs) prints its allocation counts per frame after the library time line.
+---
+ src/gallium/frontends/amigaos/amigaos_mesa.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.c b/src/gallium/frontends/amigaos/amigaos_mesa.c
+index 6dbf0ae..27df704 100644
+--- a/src/gallium/frontends/amigaos/amigaos_mesa.c
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.c
+@@ -75,6 +75,9 @@ rig_clock_us(void)
+    return freq ? ticks * 1000000u / freq : 0;
+ }
+ 
++/* in the rig's mesa.library (absent in the statically linked test programs) */
++extern void rig_mem_stats(double frames) __attribute__((weak));
++
+ /* ENV:MESA_RIG_STATS=1: every 2 seconds (or 100 frames without a timer), the counters per
+  * frame to the debug buffer */
+ static void
+@@ -117,6 +120,8 @@ rig_stats_frame(void)
+             rig_lib_time.us / f / 1000, rig_lib_time.calls / f, s.busy_checks / f,
+             s.busy_us / f / 1000, s.widen_us / f / 1000, s.swap_us / f / 1000);
+    IExec->DebugPrintF("%s", line);
++   if (rig_mem_stats)                    /* the allocator's counts (mesa.library only) */
++      rig_mem_stats(f);
+    memset(&rig_lib_time, 0, sizeof(rig_lib_time));
+    if (s.fence_waits)
+       IExec->DebugPrintF("rig: fence wait from %p %p %p (rig_stats_frame at %p)\n",
+-- 
+2.53.0
+

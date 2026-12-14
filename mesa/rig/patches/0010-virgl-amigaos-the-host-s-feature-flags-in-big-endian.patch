@@ -1,0 +1,48 @@
+From e0818bba78984f84316ed6bff967969e80acdac7 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:56:58 +0100
+Subject: [PATCH 10/18] virgl/amigaos: the host's feature flags in big-endian
+ bit order
+
+caps.v1.bset is a struct of 1-bit bitfields. The little-endian host fills them from bit 0;
+GCC on big-endian PowerPC reads them from bit 31. After the 32-bit byte swap the word's bits
+are reversed as well. Before, every flag read its mirror: six features the host lacks read as
+present (color clamping, polygon stipple, stencil export, ...) and six it has read as missing
+(timer and occlusion queries, tessellation shaders, texture_query_lod, ...). Desktop GL now
+reaches the host's level (4.2 here) instead of stopping below 3.3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+index 316b597..bc92d66 100644
+--- a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
++++ b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+@@ -47,6 +47,7 @@
+ #include <graphics/gfx.h>
+ #include <proto/virtiogpu.h>
+ 
++#include "util/u_math.h"
+ #include "util/os_time.h"
+ #include "util/u_memory.h"
+ #include "util/u_inlines.h"
+@@ -589,6 +590,14 @@ static int virgl_amigaos_get_caps(struct virgl_winsys *vws,
+       uint32_t n = MIN2(got, size) / 4;
+       for (uint32_t i = 0; i < n; i++)
+          w[i] = __builtin_bswap32(w[i]);
++      /* bset is a struct of 1-bit bitfields: the little-endian host fills them from bit 0,
++       * GCC on big-endian PowerPC reads them from bit 31, so the word's bits are reversed too
++       * (without this every feature flag reads its mirror: e.g. timer_query read 0, which
++       * kept desktop GL below 3.3) */
++      if (got >= offsetof(struct virgl_caps_v1, bset) + sizeof(caps->caps.v1.bset)) {
++         uint32_t *b = (uint32_t *)&caps->caps.v1.bset;
++         *b = util_bitreverse(*b);
++      }
+       /* except the renderer name, which is bytes */
+       if (got >= offsetof(union virgl_caps, v2.renderer) + sizeof(caps->caps.v2.renderer)) {
+          uint32_t *r = (uint32_t *)caps->caps.v2.renderer;
+-- 
+2.53.0
+

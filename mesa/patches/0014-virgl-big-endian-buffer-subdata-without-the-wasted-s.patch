@@ -1,0 +1,82 @@
+From de9274b4e210f3c372b5e6e37670163c67ec617c Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:18:15 +0100
+Subject: [PATCH 14/14] virgl: big-endian buffer subdata without the wasted
+ swap, merged again for whole words
+
+A buffer map with PIPE_MAP_DISCARD_RANGE was swapped into the CPU's order before the caller
+overwrote the whole range (u_default_buffer_subdata maps WRITE | DISCARD_RANGE), one wasted
+pass over the data on every glBufferSubData. A discarded range's old contents now count as not
+mattering (a widened one lost DISCARD_RANGE before this check, so its edge words still come
+over).
+
+virgl_buffer_subdata never extended a queued transfer on big-endian CPUs, so small subdata
+calls were no longer merged. For a word-aligned offset and size the queue now copies the data
+in swapped into the host's order (the queued transfer's own bytes are in that order already).
+---
+ src/gallium/drivers/virgl/virgl_resource.c       |  6 +++++-
+ src/gallium/drivers/virgl/virgl_transfer_queue.c | 13 +++++++++++++
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/virgl/virgl_resource.c b/src/gallium/drivers/virgl/virgl_resource.c
+index a2effc0..137cdf9 100644
+--- a/src/gallium/drivers/virgl/virgl_resource.c
++++ b/src/gallium/drivers/virgl/virgl_resource.c
+@@ -617,9 +617,12 @@ virgl_resource_transfer_map(struct pipe_context *ctx,
+       trans->swap_delta = swap_delta;
+       /* write-only maps with explicit flushes (streaming uploads) only ever have the
+        * flushed ranges written; those are swapped at unmap */
++      /* (a discarded range is written whole by the caller: its old contents need no swap;
++       * a widened one lost DISCARD_RANGE above, so its edge words still come over) */
+       bool contents_matter = (usage & PIPE_MAP_READ) ||
+                              (resource->target == PIPE_BUFFER &&
+                               !(usage & (PIPE_MAP_DISCARD_WHOLE_RESOURCE |
++                                         PIPE_MAP_DISCARD_RANGE |
+                                          PIPE_MAP_FLUSH_EXPLICIT)));
+       /* a widened write-only map with explicit flushes: its edge words also hold bytes the
+        * caller does not write, so the whole box goes to the CPU's order and back */
+@@ -1066,7 +1069,8 @@ static void virgl_buffer_subdata(struct pipe_context *pipe,
+     * the simplest way to make sure that is the case is to check the valid
+     * buffer range.
+     */
+-   if (!UTIL_ARCH_BIG_ENDIAN &&
++   /* big-endian: only whole words, which the queue swaps into the host's order */
++   if ((!UTIL_ARCH_BIG_ENDIAN || !((offset | size) & 3)) &&
+        !util_ranges_intersect(&vbuf->valid_buffer_range,
+                               offset, offset + size) &&
+        likely(!(virgl_debug & VIRGL_DEBUG_XFER)) &&
+diff --git a/src/gallium/drivers/virgl/virgl_transfer_queue.c b/src/gallium/drivers/virgl/virgl_transfer_queue.c
+index 0adfa07..26ea6f9 100644
+--- a/src/gallium/drivers/virgl/virgl_transfer_queue.c
++++ b/src/gallium/drivers/virgl/virgl_transfer_queue.c
+@@ -23,6 +23,7 @@
+ 
+ #include "util/box.h"
+ #include "util/u_inlines.h"
++#include "util/u_math.h"
+ 
+ #include "virtio-gpu/virgl_protocol.h"
+ #include "virgl_context.h"
+@@ -372,7 +373,19 @@ virgl_transfer_queue_extend_buffer(struct virgl_transfer_queue *queue,
+    assert(queued->base.resource->target == PIPE_BUFFER);
+    assert(queued->hw_res_map);
+ 
++#if UTIL_ARCH_BIG_ENDIAN
++   /* the queued transfer's bytes are in the host's order already (swapped at its unmap):
++    * the new ones go in swapped the same way (the caller keeps offset and size to words) */
++   assert(!((offset | size) & 3));
++   for (unsigned i = 0; i < size; i += 4) {
++      uint32_t w;
++      memcpy(&w, (const uint8_t *)data + i, 4);
++      w = util_bswap32(w);
++      memcpy((uint8_t *)queued->hw_res_map + offset + i, &w, 4);
++   }
++#else
+    memcpy((uint8_t *)queued->hw_res_map + offset, data, size);
++#endif
+    u_box_union_2d(&queued->base.box, &queued->base.box, &box);
+    queued->offset = queued->base.box.x;
+ 
+-- 
+2.53.0
+

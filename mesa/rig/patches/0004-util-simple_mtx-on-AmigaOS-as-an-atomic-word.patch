@@ -1,0 +1,129 @@
+From 3621b207416e6452812c857d16ee68c1e43c690e Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 00:33:11 +0100
+Subject: [PATCH 04/18] util: simple_mtx on AmigaOS as an atomic word
+
+AmigaOS has no futex, so simple_mtx fell back to mtx_t: every lock and unlock went
+through util_call_once (clib4's pthread_once and its thread lookup in the kernel), and
+every init and destroy through pthread_mutex_init/destroy. Mesa takes these on its
+per-call paths (buffer transfers create one per map).
+
+Now one compare-and-swap to lock and a store to unlock; creating and destroying cost
+nothing. A contended lock sleeps (usleep), so a lower-priority holder gets the CPU.
+
+A game's 3D scene on the QEMU AmigaOne: time in mesa.library per frame 87 -> 65 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/util/simple_mtx.c | 18 ++++++++++++++-
+ src/util/simple_mtx.h | 51 +++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 66 insertions(+), 3 deletions(-)
+
+diff --git a/src/util/simple_mtx.c b/src/util/simple_mtx.c
+index 8b53e10..afda382 100644
+--- a/src/util/simple_mtx.c
++++ b/src/util/simple_mtx.c
+@@ -6,7 +6,23 @@
+ 
+ #include "simple_mtx.h"
+ 
+-#if !UTIL_FUTEX_SUPPORTED
++#if DETECT_OS_AMIGAOS
++#include <unistd.h>
++
++void
++_simple_mtx_amigaos_wait(simple_mtx_t *mtx)
++{
++   for (unsigned tries = 0;; tries++) {
++      uint32_t expected = 0;
++      if (__atomic_compare_exchange_n(&mtx->val, &expected, 1, false, __ATOMIC_ACQUIRE,
++                                      __ATOMIC_RELAXED))
++         return;
++      /* the holder may have a lower priority: sleep instead of spinning */
++      usleep(tries < 16 ? 100 : 1000);
++   }
++}
++
++#elif !UTIL_FUTEX_SUPPORTED
+ 
+ void _simple_mtx_plain_init_once(simple_mtx_t *mtx)
+ {
+diff --git a/src/util/simple_mtx.h b/src/util/simple_mtx.h
+index 4152bb6..88569a1 100644
+--- a/src/util/simple_mtx.h
++++ b/src/util/simple_mtx.h
+@@ -52,6 +52,7 @@
+ 
+ #ifndef __OPENCL_VERSION__
+ 
++#include "util/detect_os.h"
+ #include "util/futex.h"
+ #include "util/macros.h"
+ #include "util/u_call_once.h"
+@@ -73,7 +74,53 @@
+ extern "C" {
+ #endif
+ 
+-#if UTIL_FUTEX_SUPPORTED
++#if DETECT_OS_AMIGAOS
++/* AmigaOS: no futex, and the mtx_t fallback goes through pthread_once and the C library's
++ * thread lookup on every lock. An atomic word instead: free to create and destroy, one
++ * compare-and-swap to lock; a contended lock sleeps a little (see simple_mtx.c), so a
++ * lower-priority holder gets the CPU. */
++typedef struct {
++   uint32_t val;
++} simple_mtx_t;
++
++#define SIMPLE_MTX_INITIALIZER { 0 }
++
++void _simple_mtx_amigaos_wait(simple_mtx_t *mtx);
++
++static inline void
++simple_mtx_init(simple_mtx_t *mtx, ASSERTED int type)
++{
++   assert(type == mtx_plain);
++   mtx->val = 0;
++}
++
++static inline void
++simple_mtx_destroy(ASSERTED simple_mtx_t *mtx)
++{
++}
++
++static inline void
++simple_mtx_lock(simple_mtx_t *mtx)
++{
++   uint32_t expected = 0;
++   if (!__atomic_compare_exchange_n(&mtx->val, &expected, 1, false, __ATOMIC_ACQUIRE,
++                                    __ATOMIC_RELAXED))
++      _simple_mtx_amigaos_wait(mtx);
++}
++
++static inline void
++simple_mtx_unlock(simple_mtx_t *mtx)
++{
++   __atomic_store_n(&mtx->val, 0, __ATOMIC_RELEASE);
++}
++
++static inline void
++simple_mtx_assert_locked(ASSERTED simple_mtx_t *mtx)
++{
++   assert(mtx->val);
++}
++
++#elif UTIL_FUTEX_SUPPORTED
+ typedef struct {
+    uint32_t val;
+ } simple_mtx_t;
+@@ -145,7 +192,7 @@ simple_mtx_assert_locked(ASSERTED simple_mtx_t *mtx)
+    assert(mtx->val);
+ }
+ 
+-#else /* !UTIL_FUTEX_SUPPORTED */
++#else /* !UTIL_FUTEX_SUPPORTED && !DETECT_OS_AMIGAOS */
+ 
+ typedef struct simple_mtx_t {
+    util_once_flag flag;
+-- 
+2.53.0
+

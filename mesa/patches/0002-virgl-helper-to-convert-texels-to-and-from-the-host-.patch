@@ -1,0 +1,118 @@
+From 51847cdf965a9930ac6d9216b99f4b65693f4b67 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 22:09:59 +0100
+Subject: [PATCH 2/4] virgl: helper to convert texels to and from the host's
+ byte order
+
+virgl_endian.h: which unit to swap for a pipe format (channel size for
+array formats, block size for packed ones, nothing for 8-bit channels and
+compressed formats) and a box conversion. A no-op on little-endian CPUs.
+Used by the following patches; the texture/buffer upload paths of a
+big-endian port can use it too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/virgl/virgl_endian.h | 91 ++++++++++++++++++++++++
+ 1 file changed, 91 insertions(+)
+ create mode 100644 src/gallium/drivers/virgl/virgl_endian.h
+
+diff --git a/src/gallium/drivers/virgl/virgl_endian.h b/src/gallium/drivers/virgl/virgl_endian.h
+new file mode 100644
+index 0000000..fe4ca73
+--- /dev/null
++++ b/src/gallium/drivers/virgl/virgl_endian.h
+@@ -0,0 +1,91 @@
++/*
++ * Copyright 2026 the virtiogpu.library authors.
++ * SPDX-License-Identifier: MIT
++ */
++/*
++ * Texel data between the CPU's byte order and the host's (little-endian), for big-endian
++ * guests. What the host expects for each format is what a little-endian CPU would have in
++ * memory:
++ *   - array formats (every channel the same size): each channel is a value of that size;
++ *     8-bit channels are bytes and need nothing, 16/32/64-bit channels are swapped one by one;
++ *   - packed formats (channels packed into one 16 or 32-bit value, e.g. B5G6R5, R10G10B10A2,
++ *     Z24S8): the whole block value is swapped;
++ *   - Z32_FLOAT_S8X24: two 32-bit words, each swapped;
++ *   - compressed formats: left alone (their data is defined as little-endian bytes already).
++ * The conversion is its own inverse, so the same call serves both directions.
++ */
++#ifndef VIRGL_ENDIAN_H
++#define VIRGL_ENDIAN_H
++
++#include "util/format/u_format.h"
++#include "util/u_endian.h"
++#include "util/u_math.h"
++
++/* The size in bytes of the units to swap for a format, 1 when nothing needs swapping. */
++static inline unsigned
++virgl_format_swap_unit(enum pipe_format format)
++{
++   const struct util_format_description *desc = util_format_description(format);
++
++   if (!desc || desc->block.width != 1 || desc->block.height != 1)
++      return 1; /* compressed, subsampled */
++   if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT || format == PIPE_FORMAT_X32_S8X24_UINT)
++      return 4;
++   if (desc->is_array) {
++      unsigned size = desc->channel[0].size;
++      return size >= 16 ? size / 8 : 1;
++   }
++   /* packed: one value of the block's size */
++   return desc->block.bits == 16 || desc->block.bits == 32 || desc->block.bits == 64 ?
++          desc->block.bits / 8 : 1;
++}
++
++/* Swaps count units of unit bytes in place (no-op on little-endian CPUs). */
++static inline void
++virgl_swap_units(void *data, unsigned unit, size_t count)
++{
++#if UTIL_ARCH_BIG_ENDIAN
++   switch (unit) {
++   case 2: {
++      uint16_t *p = data;
++      for (size_t i = 0; i < count; i++)
++         p[i] = util_bswap16(p[i]);
++      break;
++   }
++   case 4: {
++      uint32_t *p = data;
++      for (size_t i = 0; i < count; i++)
++         p[i] = util_bswap32(p[i]);
++      break;
++   }
++   case 8: {
++      uint64_t *p = data;
++      for (size_t i = 0; i < count; i++)
++         p[i] = util_bswap64(p[i]);
++      break;
++   }
++   default:
++      break;
++   }
++#endif
++}
++
++/* Converts the texels of a box (rows stride bytes apart, layers layer_stride apart) between
++ * the CPU's and the host's order. */
++static inline void
++virgl_convert_texels(enum pipe_format format, void *data, unsigned width, unsigned height,
++                     unsigned depth, unsigned stride, unsigned layer_stride)
++{
++#if UTIL_ARCH_BIG_ENDIAN
++   unsigned unit = virgl_format_swap_unit(format);
++   if (unit == 1)
++      return;
++   unsigned row_bytes = width * util_format_get_blocksize(format);
++   for (unsigned z = 0; z < depth; z++)
++      for (unsigned y = 0; y < height; y++)
++         virgl_swap_units((uint8_t *)data + z * layer_stride + y * stride, unit,
++                          row_bytes / unit);
++#endif
++}
++
++#endif
+-- 
+2.53.0
+

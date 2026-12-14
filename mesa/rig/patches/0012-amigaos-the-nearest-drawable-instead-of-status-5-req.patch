@@ -1,0 +1,410 @@
+From 87b0a5b8ed45dee29572aaef3a61334de6f2bd66 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 01:08:53 +0100
+Subject: [PATCH 12/18] amigaos: the nearest drawable instead of status 5;
+ requests in the debug log; no A8B8G8R8
+
+Test rig mesa.library 1.99.
+
+frontends/amigaos:
+- each drawable and context request, what it got and why one is refused go to the debug
+  buffer ("[mesa rig]" lines, read with DumpDebugBuffer);
+- multisampling asked for: drawn without it; more than 8 bits per colour: 8; none of the
+  usual depth/stencil formats: the supported one nearest to the request (test switch
+  MESA_RIG_DSNEAR=1); a screen format the host cannot render to: a 32-bit colour buffer.
+  Before, these returned MESA_STATUS_UNSUPPORTED (5).
+
+winsys/virgl/amigaos: no A8B8G8R8 colour buffers. virglrenderer keeps that format with
+GL_ABGR_EXT, which its core profile context lacks, so drawing into it gave black although
+the host lists it; such screens get B8G8R8A8, presented by the CPU path.
+
+targets/amigaos: vgltex case 10: those requests, Chaos Theory's request with a depth test,
+and bitmap drawables in 8 pixel formats (16, 24 and 32-bit) read back after the present.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/frontends/amigaos/amigaos_mesa.c  | 115 ++++++++++++---
+ src/gallium/targets/amigaos/vgltex.c          | 135 ++++++++++++++++++
+ .../virgl/amigaos/virgl_amigaos_winsys.c      |   4 +-
+ 3 files changed, 233 insertions(+), 21 deletions(-)
+
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.c b/src/gallium/frontends/amigaos/amigaos_mesa.c
+index 27df704..0e790d4 100644
+--- a/src/gallium/frontends/amigaos/amigaos_mesa.c
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.c
+@@ -375,6 +375,10 @@ next_tag(const struct TagItem **list)
+    return NULL;
+ }
+ 
++/* Drawable and context requests, and why one is refused, go to the debug buffer (read it
++ * with DumpDebugBuffer): the status codes alone do not say which request failed. */
++#define RIG_LOG(...) IExec->DebugPrintF("[mesa rig] " __VA_ARGS__)
++
+ static enum pipe_format
+ pick_format(const enum pipe_format *list, unsigned bind)
+ {
+@@ -386,6 +390,55 @@ pick_format(const enum pipe_format *list, unsigned bind)
+    return PIPE_FORMAT_NONE;
+ }
+ 
++/* The depth/stencil format for a request: the usual ones for it first; if the host has none
++ * of them, the one it has that comes nearest (enough depth and stencil bits count most, then
++ * the fewest bits beyond the request), so that a program still gets a depth buffer. */
++static enum pipe_format
++pick_depth_stencil(uint32 depth, uint32 stencil)
++{
++   static const enum pipe_format ds24s8[] = {
++      PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_S8_UINT_Z24_UNORM,
++      PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_FORMAT_NONE };
++   static const enum pipe_format ds24[] = {
++      PIPE_FORMAT_Z24X8_UNORM, PIPE_FORMAT_X8Z24_UNORM, PIPE_FORMAT_Z24_UNORM_S8_UINT,
++      PIPE_FORMAT_S8_UINT_Z24_UNORM, PIPE_FORMAT_NONE };
++   static const enum pipe_format ds16[] = {
++      PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_Z24X8_UNORM, PIPE_FORMAT_X8Z24_UNORM, PIPE_FORMAT_NONE };
++   static const enum pipe_format ds32[] = {
++      PIPE_FORMAT_Z32_FLOAT, PIPE_FORMAT_Z32_UNORM, PIPE_FORMAT_NONE };
++   static const enum pipe_format all[] = {
++      PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_Z24X8_UNORM, PIPE_FORMAT_X8Z24_UNORM,
++      PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_S8_UINT_Z24_UNORM, PIPE_FORMAT_Z32_FLOAT,
++      PIPE_FORMAT_Z32_UNORM, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_FORMAT_NONE };
++   struct pipe_screen *screen = fscreen->screen;
++   const enum pipe_format *list = stencil ? ds24s8 : depth <= 16 ? ds16 :
++                                  depth <= 24 ? ds24 : ds32;
++   /* test switch: as if the host had none of the usual formats (MESA_RIG_DSNEAR=1) */
++   char near[4];
++   bool test_near = IDOS->GetVar("MESA_RIG_DSNEAR", near, sizeof(near), GVF_GLOBAL_ONLY) > 0 &&
++                    near[0] == '1';
++   enum pipe_format f = test_near ? PIPE_FORMAT_NONE : pick_format(list, PIPE_BIND_DEPTH_STENCIL);
++   if (f != PIPE_FORMAT_NONE)
++      return f;
++
++   int best_score = 0;
++   for (const enum pipe_format *p = all; *p != PIPE_FORMAT_NONE; p++) {
++      if (!screen->is_format_supported(screen, *p, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_DEPTH_STENCIL))
++         continue;
++      int z = util_format_get_component_bits(*p, UTIL_FORMAT_COLORSPACE_ZS, 0);
++      int s = util_format_get_component_bits(*p, UTIL_FORMAT_COLORSPACE_ZS, 1);
++      int score = 1000 + (z >= (int)depth) * 2000 + (s >= (int)stencil) * 4000 -
++                  abs(z - (int)depth) - abs(s - (int)stencil);
++      if (score > best_score) {
++         best_score = score;
++         f = *p;
++      }
++   }
++   RIG_LOG("drawable: none of the usual depth/stencil formats for %lu depth and %lu stencil bits: using %s\n",
++           (unsigned long)depth, (unsigned long)stencil, util_format_short_name(f));
++   return f;
++}
++
+ static MesaStatus
+ drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagItem *tags,
+                 MesaDrawable *out)
+@@ -404,8 +457,6 @@ drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagIt
+       case MESA_DRAWABLE_RED_BITS:
+       case MESA_DRAWABLE_GREEN_BITS:
+       case MESA_DRAWABLE_BLUE_BITS:
+-         if (t->ti_Data > 8)
+-            return MESA_STATUS_UNSUPPORTED;
+          rgb = MAX2(rgb, t->ti_Data);
+          break;
+       case MESA_DRAWABLE_ALPHA_BITS:   alpha = t->ti_Data; break;
+@@ -414,11 +465,28 @@ drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagIt
+       case MESA_DRAWABLE_SAMPLES:      samples = t->ti_Data; break;
+       case MESA_DRAWABLE_DOUBLE_BUFFERED: doublebuf = t->ti_Data != 0; break;
+       default:
++         RIG_LOG("drawable refused: unknown tag 0x%08lx\n", (unsigned long)t->ti_Tag);
+          return MESA_STATUS_BAD_ARGUMENT;
+       }
+    }
+-   if (samples > 1)
+-      return MESA_STATUS_UNSUPPORTED;
++   {
++      struct BitMap *lbm = window ? window->RPort->BitMap : bitmap;
++      RIG_LOG("drawable: %s, pixel format %lu, %lu bits deep; asked rgb %lu alpha %lu depth %lu stencil %lu samples %lu %s\n",
++              window ? "window" : "bitmap", (unsigned long)IGraphics->GetBitMapAttr(lbm, BMA_PIXELFORMAT),
++              (unsigned long)IGraphics->GetBitMapAttr(lbm, BMA_DEPTH), (unsigned long)rgb, (unsigned long)alpha,
++              (unsigned long)depth, (unsigned long)stencil, (unsigned long)samples, doublebuf ? "double" : "single");
++   }
++   /* what cannot be had is given as near as possible, not refused (drawing without
++    * multisampling is better than no drawing); the log says what was changed */
++   if (rgb > 8) {
++      RIG_LOG("drawable: %lu bits per colour asked for, 8 at most: using 8\n", (unsigned long)rgb);
++      rgb = 8;
++   }
++   if (samples > 1) {
++      RIG_LOG("drawable: %lu samples asked for, multisampling is not supported yet: drawing without it\n",
++              (unsigned long)samples);
++      samples = 0;
++   }
+    /* test switch: 32-bit colour buffers on any screen (MESA_RIG_RGB8=1) */
+    char rgb8[4];
+    if (IDOS->GetVar("MESA_RIG_RGB8", rgb8, sizeof(rgb8), GVF_GLOBAL_ONLY) > 0 && rgb8[0] == '1')
+@@ -449,10 +517,19 @@ drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagIt
+     * and WritePixelArray in the winsys) */
+    if (cf == PIPE_FORMAT_NONE || (alpha && util_format_get_component_bits(
+                                       cf, UTIL_FORMAT_COLORSPACE_RGB, 3) == 0) ||
+-       rgb > util_format_get_component_bits(cf, UTIL_FORMAT_COLORSPACE_RGB, 0)) {
++       rgb > util_format_get_component_bits(cf, UTIL_FORMAT_COLORSPACE_RGB, 0) ||
++       !fscreen->screen->is_format_supported(fscreen->screen, cf, PIPE_TEXTURE_2D, 0, 0,
++                                             PIPE_BIND_RENDER_TARGET)) {
+       static const enum pipe_format fallback[] = {
+-         PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE };
++         PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_A8R8G8B8_UNORM,
++         PIPE_FORMAT_NONE };
+       cf = pick_format(fallback, PIPE_BIND_RENDER_TARGET);
++      if (cf == PIPE_FORMAT_NONE) {
++         RIG_LOG("drawable refused: the host can render to none of the 32-bit colour formats\n");
++         FREE(d);
++         screen_put();
++         return MESA_STATUS_UNSUPPORTED;
++      }
+    }
+    enum pipe_format sf = (enum pipe_format)virgl_amigaos_format_for_pixf(pixf);
+    if (sf != PIPE_FORMAT_NONE &&
+@@ -464,20 +541,9 @@ drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagIt
+    d->visual.color_format = cf;
+ 
+    if (depth || stencil) {
+-      static const enum pipe_format ds24s8[] = {
+-         PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_S8_UINT_Z24_UNORM,
+-         PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_FORMAT_NONE };
+-      static const enum pipe_format ds24[] = {
+-         PIPE_FORMAT_Z24X8_UNORM, PIPE_FORMAT_X8Z24_UNORM, PIPE_FORMAT_Z24_UNORM_S8_UINT,
+-         PIPE_FORMAT_NONE };
+-      static const enum pipe_format ds16[] = {
+-         PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_Z24X8_UNORM, PIPE_FORMAT_NONE };
+-      static const enum pipe_format ds32[] = {
+-         PIPE_FORMAT_Z32_FLOAT, PIPE_FORMAT_Z32_UNORM, PIPE_FORMAT_NONE };
+-      const enum pipe_format *list = stencil ? ds24s8 : depth <= 16 ? ds16 :
+-                                     depth <= 24 ? ds24 : ds32;
+-      d->visual.depth_stencil_format = pick_format(list, PIPE_BIND_DEPTH_STENCIL);
++      d->visual.depth_stencil_format = pick_depth_stencil(depth, stencil);
+       if (d->visual.depth_stencil_format == PIPE_FORMAT_NONE) {
++         RIG_LOG("drawable refused: the host has no depth/stencil format at all\n");
+          FREE(d);
+          screen_put();
+          return MESA_STATUS_UNSUPPORTED;
+@@ -487,6 +553,9 @@ drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagIt
+    d->visual.buffer_mask |= doublebuf ? ST_ATTACHMENT_BACK_LEFT_MASK
+                                       : ST_ATTACHMENT_FRONT_LEFT_MASK;
+ 
++   RIG_LOG("drawable: colour %s%s, screen %s, depth/stencil %s\n", util_format_short_name(cf),
++           cf == PIPE_FORMAT_NONE ? " (none)" : "", util_format_short_name(sf),
++           util_format_short_name(d->visual.depth_stencil_format));
+    d->base.visual = &d->visual;
+    d->base.fscreen = fscreen;
+    d->base.flush_front = amigaos_flush_front;
+@@ -570,8 +639,13 @@ MesaCreateContext(MesaDrawable drawable, const struct TagItem *tags, MesaContext
+          return MESA_STATUS_BAD_ARGUMENT;
+       }
+    }
+-   if (flags)
++   RIG_LOG("context: api %lu profile %lu version %lu.%lu flags 0x%lx%s\n", (unsigned long)api,
++           (unsigned long)profile, (unsigned long)major, (unsigned long)minor, (unsigned long)flags,
++           share ? " shared" : "");
++   if (flags) {
++      RIG_LOG("context refused: flags 0x%lx (none supported)\n", (unsigned long)flags);
+       return MESA_STATUS_UNSUPPORTED;
++   }
+ 
+    struct st_context_attribs attribs;
+    memset(&attribs, 0, sizeof(attribs));
+@@ -613,6 +687,7 @@ MesaCreateContext(MesaDrawable drawable, const struct TagItem *tags, MesaContext
+    enum st_context_error err;
+    c->st = st_api_create_context(fscreen, &attribs, &err, share ? share->st : NULL);
+    if (!c->st) {
++      RIG_LOG("context refused by Mesa: error %d (1 no memory, 2 version not available)\n", (int)err);
+       FREE(c);
+       screen_put();
+       return MESA_STATUS_CONTEXT_FAILED;
+diff --git a/src/gallium/targets/amigaos/vgltex.c b/src/gallium/targets/amigaos/vgltex.c
+index 97a98c2..9b604a3 100644
+--- a/src/gallium/targets/amigaos/vgltex.c
++++ b/src/gallium/targets/amigaos/vgltex.c
+@@ -11,12 +11,17 @@
+  *   8 transform feedback: the GPU writes a buffer, the CPU reads it (MapBufferRange,
+  *     at a word-unaligned offset too)
+  *   9 desktop GL: GL_DOUBLE and GL_SHORT vertex arrays
++ *  10 requests that cannot be met exactly are met as near as possible, not refused
++ *     (multisampling, 10 bits per colour, no usual depth format), Chaos Theory's request,
++ *     and drawing into 16, 24 and 32-bit bitmaps of each pixel format
+  */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <proto/exec.h>
+ #include <proto/intuition.h>
++#include <proto/graphics.h>
++#include <proto/dos.h>
+ #include <GLES3/gl3.h>
+ #include "rig_client.h"
+ 
+@@ -26,6 +31,7 @@ extern void glBegin(GLenum mode);
+ extern void glEnd(void);
+ extern void glColor3f(GLfloat r, GLfloat g, GLfloat b);
+ extern void glVertex2f(GLfloat x, GLfloat y);
++extern void glVertex3f(GLfloat x, GLfloat y, GLfloat z);
+ extern void glMatrixMode(GLenum mode);
+ extern void glLoadIdentity(void);
+ #define GL_VERTEX_ARRAY 0x8074
+@@ -397,6 +403,133 @@ static void test_desktop(MesaDrawable d)
+    MesaDestroyContext(c);
+ }
+ 
++/* 10a-c: clears green and checks it; with depth_check, red at depth 0 and then blue behind
++ * it at 0.5 (the depth test must keep red) */
++static void near_draw(MesaDrawable d, const struct TagItem *ctags, int depth_check, const char *what)
++{
++   MesaContext c;
++   MesaStatus rc = MesaCreateContext(d, ctags, &c);
++   if (rc != MESA_STATUS_OK) {
++      printf("     MesaCreateContext status %d\n", (int)rc);
++      check(0, what);
++      return;
++   }
++   MesaMakeCurrent(c, d, d);
++   glViewport(0, 0, W, H);
++   glClearColor(0, 1, 0, 1);
++   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++   int ok = px_is(32, 32, 0, 255, 0, what);
++   if (depth_check) {
++      glEnable(GL_DEPTH_TEST);
++      glBegin(GL_QUADS);
++      glColor3f(1, 0, 0);
++      glVertex3f(-1, -1, 0); glVertex3f(1, -1, 0); glVertex3f(1, 1, 0); glVertex3f(-1, 1, 0);
++      glColor3f(0, 0, 1);
++      glVertex3f(-1, -1, 0.5f); glVertex3f(1, -1, 0.5f); glVertex3f(1, 1, 0.5f); glVertex3f(-1, 1, 0.5f);
++      glEnd();
++      glDisable(GL_DEPTH_TEST);
++      ok = px_is(32, 32, 255, 0, 0, what) && ok;
++   }
++   ok = glGetError() == GL_NO_ERROR && ok;
++   MesaSwapBuffers(d);
++   MesaUnbindCurrent();
++   MesaDestroyContext(c);
++   check(ok, what);
++}
++
++static void test_near_requests(struct Window *win)
++{
++   static const struct TagItem msaa[] = {
++      { MESA_DRAWABLE_RED_BITS, 10 }, { MESA_DRAWABLE_GREEN_BITS, 10 },
++      { MESA_DRAWABLE_BLUE_BITS, 10 }, { MESA_DRAWABLE_SAMPLES, 4 }, { TAG_DONE, 0 } };
++   /* what SDL asks for Chaos Theory (os4depot demo/scene/chaostheory.lha) */
++   static const struct TagItem chaos[] = {
++      { MESA_DRAWABLE_RED_BITS, 8 }, { MESA_DRAWABLE_GREEN_BITS, 8 }, { MESA_DRAWABLE_BLUE_BITS, 8 },
++      { MESA_DRAWABLE_ALPHA_BITS, 8 }, { MESA_DRAWABLE_DEPTH_BITS, 24 },
++      { MESA_DRAWABLE_STENCIL_BITS, 0 }, { MESA_DRAWABLE_DOUBLE_BUFFERED, TRUE }, { TAG_DONE, 0 } };
++   static const struct TagItem compat33[] = {
++      { MESA_CONTEXT_API, MESA_API_OPENGL }, { MESA_CONTEXT_PROFILE, MESA_PROFILE_COMPATIBILITY },
++      { MESA_CONTEXT_MAJOR_VERSION, 3 }, { MESA_CONTEXT_MINOR_VERSION, 3 }, { TAG_DONE, 0 } };
++   static const struct {
++      const struct TagItem *tags, *ctx;
++      int depth_check, dsnear;
++      const char *what;
++   } cases[] = {
++      { msaa, NULL, 0, 0, "10a 4 samples and 10 bits per colour asked for: drawn without" },
++      { chaos, compat33, 1, 0, "10b Chaos Theory's request, 3.3 compatibility, depth test" },
++      { chaos, compat33, 1, 1, "10c the same with the nearest depth format (MESA_RIG_DSNEAR=1)" },
++   };
++   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
++      MesaDrawable d;
++      if (cases[i].dsnear)
++         IDOS->SetVar("MESA_RIG_DSNEAR", "1", -1, GVF_GLOBAL_ONLY);
++      MesaStatus rc = MesaCreateWindowDrawable(win, cases[i].tags, &d);
++      if (cases[i].dsnear)
++         IDOS->DeleteVar("MESA_RIG_DSNEAR", GVF_GLOBAL_ONLY);
++      if (rc != MESA_STATUS_OK) {
++         printf("     MesaCreateWindowDrawable status %d\n", (int)rc);
++         check(0, cases[i].what);
++         continue;
++      }
++      near_draw(d, cases[i].ctx, cases[i].depth_check, cases[i].what);
++      MesaDestroyDrawable(d);
++   }
++}
++
++/* 10d: a bitmap drawable in each pixel format graphics.library can allocate here: the
++ * colour drawn must be in the bitmap after MesaSwapBuffers (24-bit and other formats the
++ * host cannot render to are presented by the CPU) */
++static void test_bitmaps(void)
++{
++   static const struct { uint32 pixf, depth; const char *name; } f[] = {
++      { PIXF_A8R8G8B8, 32, "A8R8G8B8" }, { PIXF_B8G8R8A8, 32, "B8G8R8A8" },
++      { PIXF_R8G8B8A8, 32, "R8G8B8A8" }, { PIXF_A8B8G8R8, 32, "A8B8G8R8" },
++      { PIXF_R8G8B8, 24, "R8G8B8" }, { PIXF_B8G8R8, 24, "B8G8R8" },
++      { PIXF_R5G6B5PC, 16, "R5G6B5PC" }, { PIXF_R5G6B5, 16, "R5G6B5" } };
++   for (unsigned i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
++      char what[80];
++      snprintf(what, sizeof(what), "10d %s bitmap: drawn and presented", f[i].name);
++      struct BitMap *bm = IGraphics->AllocBitMapTags(W, H, f[i].depth,
++                                                     BMATags_PixelFormat, f[i].pixf, TAG_DONE);
++      if (!bm || IGraphics->GetBitMapAttr(bm, BMA_PIXELFORMAT) != f[i].pixf) {
++         printf("     %s: graphics.library gives no such bitmap here, skipped\n", f[i].name);
++         if (bm)
++            IGraphics->FreeBitMap(bm);
++         continue;
++      }
++      MesaDrawable d;
++      MesaContext c;
++      MesaStatus rc = MesaCreateBitmapDrawable(bm, NULL, &d);
++      if (rc != MESA_STATUS_OK || (rc = MesaCreateContext(d, NULL, &c)) != MESA_STATUS_OK) {
++         printf("     status %d\n", (int)rc);
++         check(0, what);
++         IGraphics->FreeBitMap(bm);
++         continue;
++      }
++      MesaMakeCurrent(c, d, d);
++      glViewport(0, 0, W, H);
++      glClearColor(1.0f, 0.5f, 0.0f, 1.0f);
++      glClear(GL_COLOR_BUFFER_BIT);
++      int ok = px_is(32, 32, 255, 128, 0, what);
++      MesaSwapBuffers(d);
++      MesaUnbindCurrent();
++      MesaDestroyContext(c);
++      MesaDestroyDrawable(d);
++      struct RastPort rp;
++      uint8 rgb[4] = { 0, 0, 0, 0 };
++      IGraphics->InitRastPort(&rp);
++      rp.BitMap = bm;
++      IGraphics->ReadPixelArray(&rp, 32, 32, rgb, 0, 0, 3, PIXF_R8G8B8, 1, 1);
++      if (!near(rgb[0], 255) || !near(rgb[1], 128) || !near(rgb[2], 0)) {
++         printf("     %s bitmap after MesaSwapBuffers: %d %d %d, want 255 128 0\n", f[i].name,
++                rgb[0], rgb[1], rgb[2]);
++         ok = 0;
++      }
++      check(ok, what);
++      IGraphics->FreeBitMap(bm);
++   }
++}
++
+ int main(void)
+ {
+    if (!rig_open())
+@@ -423,6 +556,8 @@ int main(void)
+    test_desktop(d);
+    test_compat33(d);
+    MesaDestroyDrawable(d);
++   test_near_requests(win);
++   test_bitmaps();
+    IIntuition->CloseWindow(win);
+    printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 10 : 0;
+diff --git a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+index bc92d66..0821e88 100644
+--- a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
++++ b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+@@ -699,7 +699,9 @@ virgl_amigaos_format_for_pixf(uint32_t pixf)
+    case PIXF_B8G8R8A8: return PIPE_FORMAT_B8G8R8A8_UNORM;
+    case PIXF_A8R8G8B8: return PIPE_FORMAT_A8R8G8B8_UNORM;
+    case PIXF_R8G8B8A8: return PIPE_FORMAT_R8G8B8A8_UNORM;
+-   case PIXF_A8B8G8R8: return PIPE_FORMAT_A8B8G8R8_UNORM;
++   /* no PIXF_A8B8G8R8: virglrenderer keeps A8B8G8R8 with GL_ABGR_EXT, which its core profile
++    * context does not have, so drawing into it gives nothing (black) although the host lists
++    * it; such screens get a B8G8R8A8 colour buffer, presented by the CPU path */
+    case PIXF_R5G6B5PC: return PIPE_FORMAT_B5G6R5_UNORM;
+    default:            return PIPE_FORMAT_NONE;
+    }
+-- 
+2.53.0
+

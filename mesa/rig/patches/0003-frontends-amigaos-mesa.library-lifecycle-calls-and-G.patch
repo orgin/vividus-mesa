@@ -1,0 +1,1452 @@
+From 960a94e3cc7a5319c4c692ae79a0f9fd097f9327 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 13:20:18 +0100
+Subject: [PATCH 03/18] frontends/amigaos: mesa.library lifecycle calls, and GL
+ test programs
+
+MesaCreateWindowDrawable, MesaCreateContext, MesaMakeCurrent, MesaSwapBuffers etc. as in
+the mesa.library 1.x SDK (mesa/mesa_defs.h), over the state tracker, modelled on the Haiku
+frontend. targets/amigaos links them statically with Mesa into test programs: vgltri,
+vglread, vgltex.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/frontends/amigaos/amigaos_mesa.c | 594 +++++++++++++++++++
+ src/gallium/frontends/amigaos/amigaos_mesa.h |  30 +
+ src/gallium/frontends/amigaos/meson.build    |  13 +
+ src/gallium/meson.build                      |   4 +
+ src/gallium/targets/amigaos/meson.build      |  19 +
+ src/gallium/targets/amigaos/rig_client.h     |  47 ++
+ src/gallium/targets/amigaos/vglread.c        |  55 ++
+ src/gallium/targets/amigaos/vgltex.c         | 382 ++++++++++++
+ src/gallium/targets/amigaos/vgltri.c         | 214 +++++++
+ 9 files changed, 1358 insertions(+)
+ create mode 100644 src/gallium/frontends/amigaos/amigaos_mesa.c
+ create mode 100644 src/gallium/frontends/amigaos/amigaos_mesa.h
+ create mode 100644 src/gallium/frontends/amigaos/meson.build
+ create mode 100644 src/gallium/targets/amigaos/meson.build
+ create mode 100644 src/gallium/targets/amigaos/rig_client.h
+ create mode 100644 src/gallium/targets/amigaos/vglread.c
+ create mode 100644 src/gallium/targets/amigaos/vgltex.c
+ create mode 100644 src/gallium/targets/amigaos/vgltri.c
+
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.c b/src/gallium/frontends/amigaos/amigaos_mesa.c
+new file mode 100644
+index 0000000..9115516
+--- /dev/null
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.c
+@@ -0,0 +1,594 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * AmigaOS 4 frontend: the mesa.library lifecycle calls (mesa/mesa_defs.h) over the
++ * Gallium state tracker, with the virgl driver on virtiogpu.library underneath.
++ *
++ * Modelled on the Haiku frontend (frontends/hgl). A drawable is a window's inner area;
++ * its colour buffer is a Gallium texture in the window's pixel format, presented by
++ * pipe_screen::flush_frontbuffer (the winsys copies it into video memory on the host
++ * side and blits it into the window's RastPort).
++ *
++ * This is a test rig: one screen for the process, the current context in a plain
++ * global (one task).
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include <proto/exec.h>
++#include <proto/graphics.h>
++#include <proto/dos.h>
++#include <intuition/intuition.h>
++#include <graphics/gfx.h>
++
++#include <mesa/mesa_defs.h>
++
++#include "util/u_atomic.h"
++#include "util/u_memory.h"
++#include "util/u_inlines.h"
++#include "util/format/u_format.h"
++#include "pipe/p_screen.h"
++#include "frontend/api.h"
++#include "state_tracker/st_context.h"
++#include "glapi/glapi.h"
++
++#include "virgl/amigaos/virgl_amigaos_public.h"
++
++#include "amigaos_mesa.h"
++
++struct MesaDrawableImpl {
++   struct pipe_frontend_drawable base;
++   struct st_visual visual;
++   struct Window *window;
++   struct BitMap *bitmap;          /* bitmap drawables */
++   struct RastPort bitmap_rp;
++   unsigned width, height;         /* size of the textures */
++   unsigned mask;
++   struct pipe_resource *textures[ST_ATTACHMENT_COUNT];
++   struct virgl_amigaos_drawable handle;
++   bool cpu_present;               /* presented by a readback and WritePixelArray */
++   /* colour buffer not in the screen's format, which can be rendered to: presenting blits it
++    * on the host into present_tex (screen format), which is then copied as usual */
++   enum pipe_format screen_format;
++   struct pipe_resource *present_tex;
++};
++
++struct MesaContextImpl {
++   struct st_context *st;
++   MesaDrawable draw, read;
++};
++
++static struct pipe_frontend_screen *fscreen;
++static unsigned fscreen_users;
++static uint32_t drawable_id;
++static MesaContext current;
++
++static int
++amigaos_get_param(struct pipe_frontend_screen *fs, enum st_manager_param param)
++{
++   (void)fs;
++   return param == ST_MANAGER_BROKEN_INVALIDATE;
++}
++
++static MesaStatus
++screen_get(void)
++{
++   if (fscreen) {
++      fscreen_users++;
++      return MESA_STATUS_OK;
++   }
++   struct pipe_screen *screen = virgl_amigaos_screen_create(NULL);
++   if (!screen)
++      return MESA_STATUS_SCREEN_UNAVAILABLE;
++   fscreen = CALLOC_STRUCT(pipe_frontend_screen);
++   if (!fscreen) {
++      screen->destroy(screen);
++      return MESA_STATUS_NO_MEMORY;
++   }
++   fscreen->screen = screen;
++   fscreen->get_param = amigaos_get_param;
++   fscreen_users = 1;
++   return MESA_STATUS_OK;
++}
++
++static void
++screen_put(void)
++{
++   if (!fscreen || --fscreen_users)
++      return;
++   struct pipe_screen *screen = fscreen->screen;
++   st_screen_destroy(fscreen);
++   FREE(fscreen);
++   fscreen = NULL;
++   screen->destroy(screen);
++}
++
++/* Inner size of the drawable now (the window may have been resized) */
++static void
++drawable_size(MesaDrawable d, unsigned *w, unsigned *h)
++{
++   if (d->window) {
++      struct Window *win = d->window;
++      int iw = win->Width - win->BorderLeft - win->BorderRight;
++      int ih = win->Height - win->BorderTop - win->BorderBottom;
++      *w = iw > 0 ? iw : 1;
++      *h = ih > 0 ? ih : 1;
++      d->handle.rp = win->RPort;
++      d->handle.x = win->BorderLeft;
++      d->handle.y = win->BorderTop;
++   } else {
++      *w = IGraphics->GetBitMapAttr(d->bitmap, BMA_ACTUALWIDTH);
++      *h = IGraphics->GetBitMapAttr(d->bitmap, BMA_HEIGHT);
++   }
++}
++
++/* Make the state tracker revalidate when the size changed */
++static void
++drawable_check_size(MesaDrawable d)
++{
++   unsigned w, h;
++   drawable_size(d, &w, &h);
++   if (w != d->width || h != d->height)
++      p_atomic_inc(&d->base.stamp);
++}
++
++static bool
++drawable_textures(MesaDrawable d, unsigned width, unsigned height, unsigned mask)
++{
++   struct pipe_screen *screen = fscreen->screen;
++
++   if (d->width != width || d->height != height) {
++      for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; i++)
++         pipe_resource_reference(&d->textures[i], NULL);
++      pipe_resource_reference(&d->present_tex, NULL);
++   }
++
++   struct pipe_resource templat;
++   memset(&templat, 0, sizeof(templat));
++   templat.target = PIPE_TEXTURE_2D;
++   templat.width0 = width;
++   templat.height0 = height;
++   templat.depth0 = 1;
++   templat.array_size = 1;
++
++   for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; i++) {
++      if (!((1u << i) & d->visual.buffer_mask) || d->textures[i])
++         continue;
++      if (i == ST_ATTACHMENT_DEPTH_STENCIL) {
++         templat.format = d->visual.depth_stencil_format;
++         templat.bind = PIPE_BIND_DEPTH_STENCIL;
++      } else {
++         templat.format = d->visual.color_format;
++         templat.bind = PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_RENDER_TARGET;
++         /* presented by a readback into guest memory: needs full guest memory, which
++          * virgl gives shared resources only */
++         if (d->cpu_present)
++            templat.bind |= PIPE_BIND_SHARED;
++      }
++      if (templat.format == PIPE_FORMAT_NONE)
++         continue;
++      d->textures[i] = screen->resource_create(screen, &templat);
++      if (!d->textures[i])
++         return false;
++   }
++   d->width = width;
++   d->height = height;
++   d->mask = mask;
++   return true;
++}
++
++static bool
++amigaos_validate(struct st_context *st, struct pipe_frontend_drawable *drawable,
++                 const enum st_attachment_type *statts, unsigned count,
++                 struct pipe_resource **out, struct pipe_resource **resolve)
++{
++   MesaDrawable d = (MesaDrawable)drawable;
++   unsigned want = 0, w, h;
++   (void)st;
++   (void)resolve;
++
++   for (unsigned i = 0; i < count; i++)
++      want |= 1u << statts[i];
++   drawable_size(d, &w, &h);
++   if (w != d->width || h != d->height || (want & ~d->mask)) {
++      if (!drawable_textures(d, w, h, want))
++         return false;
++   }
++   for (unsigned i = 0; i < count; i++)
++      pipe_resource_reference(&out[i], d->textures[statts[i]]);
++   return true;
++}
++
++static void
++present(struct st_context *st, MesaDrawable d, struct pipe_resource *tex)
++{
++   if (!tex || !st)
++      return;
++   if (d->bitmap)
++      d->handle.rp = &d->bitmap_rp;
++   if (d->screen_format != PIPE_FORMAT_NONE && tex->format != d->screen_format) {
++      /* convert on the host: blit into a buffer in the screen's format */
++      struct pipe_screen *screen = fscreen->screen;
++      if (!d->present_tex || d->present_tex->width0 != tex->width0 ||
++          d->present_tex->height0 != tex->height0) {
++         struct pipe_resource templat;
++         memset(&templat, 0, sizeof(templat));
++         templat.target = PIPE_TEXTURE_2D;
++         templat.format = d->screen_format;
++         templat.width0 = tex->width0;
++         templat.height0 = tex->height0;
++         templat.depth0 = 1;
++         templat.array_size = 1;
++         templat.bind = PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_RENDER_TARGET;
++         pipe_resource_reference(&d->present_tex, NULL);
++         d->present_tex = screen->resource_create(screen, &templat);
++      }
++      if (d->present_tex) {
++         struct pipe_blit_info blit;
++         memset(&blit, 0, sizeof(blit));
++         blit.src.resource = tex;
++         blit.src.format = tex->format;
++         blit.src.box = (struct pipe_box){ .width = tex->width0, .height = tex->height0, .depth = 1 };
++         blit.dst.resource = d->present_tex;
++         blit.dst.format = d->present_tex->format;
++         blit.dst.box = blit.src.box;
++         blit.mask = PIPE_MASK_RGBA;
++         blit.filter = PIPE_TEX_FILTER_NEAREST;
++         st->pipe->blit(st->pipe, &blit);
++         tex = d->present_tex;
++      }
++   }
++   fscreen->screen->flush_frontbuffer(fscreen->screen, st->pipe, tex, 0, 0,
++                                      &d->handle, 0, NULL);
++}
++
++static bool
++amigaos_flush_front(struct st_context *st, struct pipe_frontend_drawable *drawable,
++                    enum st_attachment_type statt)
++{
++   MesaDrawable d = (MesaDrawable)drawable;
++   if (statt != ST_ATTACHMENT_FRONT_LEFT)
++      return false;
++   present(st, d, d->textures[statt]);
++   return true;
++}
++
++/* Walks a tag list: TAG_DONE ends, TAG_MORE follows, TAG_IGNORE and TAG_SKIP skip */
++static const struct TagItem *
++next_tag(const struct TagItem **list)
++{
++   while (*list) {
++      const struct TagItem *t = *list;
++      switch (t->ti_Tag) {
++      case TAG_DONE:
++         *list = NULL;
++         return NULL;
++      case TAG_MORE:
++         *list = (const struct TagItem *)t->ti_Data;
++         continue;
++      case TAG_IGNORE:
++         *list = t + 1;
++         continue;
++      case TAG_SKIP:
++         *list = t + 1 + t->ti_Data;
++         continue;
++      default:
++         *list = t + 1;
++         return t;
++      }
++   }
++   return NULL;
++}
++
++static enum pipe_format
++pick_format(const enum pipe_format *list, unsigned bind)
++{
++   struct pipe_screen *screen = fscreen->screen;
++   for (; *list != PIPE_FORMAT_NONE; list++) {
++      if (screen->is_format_supported(screen, *list, PIPE_TEXTURE_2D, 0, 0, bind))
++         return *list;
++   }
++   return PIPE_FORMAT_NONE;
++}
++
++static MesaStatus
++drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagItem *tags,
++                MesaDrawable *out)
++{
++   uint32 depth = 24, stencil = 8, alpha = 0, samples = 0, rgb = 0;
++   BOOL doublebuf = TRUE;
++   const struct TagItem *t;
++   MesaStatus rc;
++
++   if (!out || (!window && !bitmap))
++      return MESA_STATUS_BAD_ARGUMENT;
++   *out = NULL;
++
++   while ((t = next_tag(&tags))) {
++      switch (t->ti_Tag) {
++      case MESA_DRAWABLE_RED_BITS:
++      case MESA_DRAWABLE_GREEN_BITS:
++      case MESA_DRAWABLE_BLUE_BITS:
++         if (t->ti_Data > 8)
++            return MESA_STATUS_UNSUPPORTED;
++         rgb = MAX2(rgb, t->ti_Data);
++         break;
++      case MESA_DRAWABLE_ALPHA_BITS:   alpha = t->ti_Data; break;
++      case MESA_DRAWABLE_DEPTH_BITS:   depth = t->ti_Data ? t->ti_Data : 24; break;
++      case MESA_DRAWABLE_STENCIL_BITS: stencil = t->ti_Data; break;
++      case MESA_DRAWABLE_SAMPLES:      samples = t->ti_Data; break;
++      case MESA_DRAWABLE_DOUBLE_BUFFERED: doublebuf = t->ti_Data != 0; break;
++      default:
++         return MESA_STATUS_BAD_ARGUMENT;
++      }
++   }
++   if (samples > 1)
++      return MESA_STATUS_UNSUPPORTED;
++   /* test switch: 32-bit colour buffers on any screen (MESA_RIG_RGB8=1) */
++   char rgb8[4];
++   if (IDOS->GetVar("MESA_RIG_RGB8", rgb8, sizeof(rgb8), GVF_GLOBAL_ONLY) > 0 && rgb8[0] == '1')
++      rgb = 8;
++
++   rc = screen_get();
++   if (rc != MESA_STATUS_OK)
++      return rc;
++
++   MesaDrawable d = CALLOC_STRUCT(MesaDrawableImpl);
++   if (!d) {
++      screen_put();
++      return MESA_STATUS_NO_MEMORY;
++   }
++   d->window = window;
++   d->bitmap = bitmap;
++   if (bitmap) {
++      IGraphics->InitRastPort(&d->bitmap_rp);
++      d->bitmap_rp.BitMap = bitmap;
++   }
++
++   /* Colour buffer in the pixel format of the screen, so presenting is a straight copy */
++   struct BitMap *bm = window ? window->RPort->BitMap : bitmap;
++   uint32 pixf = IGraphics->GetBitMapAttr(bm, BMA_PIXELFORMAT);
++   enum pipe_format cf = (enum pipe_format)virgl_amigaos_format_for_pixf(pixf);
++   /* more colour or alpha bits than the screen has: render in 32 bits and convert when
++    * presenting (on the host when the screen's format can be rendered to, else by a readback
++    * and WritePixelArray in the winsys) */
++   if (cf == PIPE_FORMAT_NONE || (alpha && util_format_get_component_bits(
++                                      cf, UTIL_FORMAT_COLORSPACE_RGB, 3) == 0) ||
++       rgb > util_format_get_component_bits(cf, UTIL_FORMAT_COLORSPACE_RGB, 0)) {
++      static const enum pipe_format fallback[] = {
++         PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE };
++      cf = pick_format(fallback, PIPE_BIND_RENDER_TARGET);
++   }
++   enum pipe_format sf = (enum pipe_format)virgl_amigaos_format_for_pixf(pixf);
++   if (sf != PIPE_FORMAT_NONE &&
++       !fscreen->screen->is_format_supported(fscreen->screen, sf, PIPE_TEXTURE_2D, 0, 0,
++                                             PIPE_BIND_RENDER_TARGET))
++      sf = PIPE_FORMAT_NONE;
++   d->screen_format = sf;
++   d->cpu_present = sf == PIPE_FORMAT_NONE;
++   d->visual.color_format = cf;
++
++   if (depth || stencil) {
++      static const enum pipe_format ds24s8[] = {
++         PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_S8_UINT_Z24_UNORM,
++         PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_FORMAT_NONE };
++      static const enum pipe_format ds24[] = {
++         PIPE_FORMAT_Z24X8_UNORM, PIPE_FORMAT_X8Z24_UNORM, PIPE_FORMAT_Z24_UNORM_S8_UINT,
++         PIPE_FORMAT_NONE };
++      static const enum pipe_format ds16[] = {
++         PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_Z24X8_UNORM, PIPE_FORMAT_NONE };
++      static const enum pipe_format ds32[] = {
++         PIPE_FORMAT_Z32_FLOAT, PIPE_FORMAT_Z32_UNORM, PIPE_FORMAT_NONE };
++      const enum pipe_format *list = stencil ? ds24s8 : depth <= 16 ? ds16 :
++                                     depth <= 24 ? ds24 : ds32;
++      d->visual.depth_stencil_format = pick_format(list, PIPE_BIND_DEPTH_STENCIL);
++      if (d->visual.depth_stencil_format == PIPE_FORMAT_NONE) {
++         FREE(d);
++         screen_put();
++         return MESA_STATUS_UNSUPPORTED;
++      }
++      d->visual.buffer_mask |= ST_ATTACHMENT_DEPTH_STENCIL_MASK;
++   }
++   d->visual.buffer_mask |= doublebuf ? ST_ATTACHMENT_BACK_LEFT_MASK
++                                      : ST_ATTACHMENT_FRONT_LEFT_MASK;
++
++   d->base.visual = &d->visual;
++   d->base.fscreen = fscreen;
++   d->base.flush_front = amigaos_flush_front;
++   d->base.validate = amigaos_validate;
++   d->base.ID = p_atomic_inc_return(&drawable_id);
++   p_atomic_set(&d->base.stamp, 1);
++
++   *out = d;
++   return MESA_STATUS_OK;
++}
++
++MesaStatus
++MesaCreateWindowDrawable(struct Window *window, const struct TagItem *tags,
++                         MesaDrawable *out_drawable)
++{
++   if (!window)
++      return MESA_STATUS_BAD_ARGUMENT;
++   return drawable_create(window, NULL, tags, out_drawable);
++}
++
++MesaStatus
++MesaCreateBitmapDrawable(struct BitMap *bitmap, const struct TagItem *tags,
++                         MesaDrawable *out_drawable)
++{
++   if (!bitmap)
++      return MESA_STATUS_BAD_ARGUMENT;
++   return drawable_create(NULL, bitmap, tags, out_drawable);
++}
++
++MesaStatus
++MesaSetDrawableBitmap(MesaDrawable d, struct BitMap *bitmap)
++{
++   if (!d || !d->bitmap || !bitmap)
++      return MESA_STATUS_BAD_ARGUMENT;
++   d->bitmap = bitmap;
++   d->bitmap_rp.BitMap = bitmap;
++   drawable_check_size(d);
++   return MESA_STATUS_OK;
++}
++
++MesaStatus
++MesaDestroyDrawable(MesaDrawable d)
++{
++   if (!d)
++      return MESA_STATUS_BAD_ARGUMENT;
++   if (current && (current->draw == d || current->read == d))
++      return MESA_STATUS_BUSY;
++   for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; i++)
++      pipe_resource_reference(&d->textures[i], NULL);
++   pipe_resource_reference(&d->present_tex, NULL);
++   if (fscreen)
++      st_api_destroy_drawable(&d->base);
++   FREE(d);
++   screen_put();
++   return MESA_STATUS_OK;
++}
++
++MesaStatus
++MesaCreateContext(MesaDrawable drawable, const struct TagItem *tags, MesaContext *out_context)
++{
++   MesaAPI api = MESA_API_GLES2;
++   MesaProfile profile = MESA_PROFILE_ES;
++   uint32 major = 2, minor = 0, flags = 0;
++   MesaContext share = NULL;
++   BOOL have_profile = FALSE;
++   const struct TagItem *t;
++
++   if (!drawable || !out_context)
++      return MESA_STATUS_BAD_ARGUMENT;
++   *out_context = NULL;
++
++   while ((t = next_tag(&tags))) {
++      switch (t->ti_Tag) {
++      case MESA_CONTEXT_API:           api = (MesaAPI)t->ti_Data; break;
++      case MESA_CONTEXT_PROFILE:       profile = (MesaProfile)t->ti_Data; have_profile = TRUE; break;
++      case MESA_CONTEXT_MAJOR_VERSION: major = t->ti_Data; break;
++      case MESA_CONTEXT_MINOR_VERSION: minor = t->ti_Data; break;
++      case MESA_CONTEXT_FLAGS:         flags = t->ti_Data; break;
++      case MESA_CONTEXT_SHARE_WITH:    share = (MesaContext)t->ti_Data; break;
++      default:
++         return MESA_STATUS_BAD_ARGUMENT;
++      }
++   }
++   if (flags)
++      return MESA_STATUS_UNSUPPORTED;
++
++   struct st_context_attribs attribs;
++   memset(&attribs, 0, sizeof(attribs));
++   if (api == MESA_API_GLES2) {
++      if (have_profile && profile != MESA_PROFILE_ES)
++         return MESA_STATUS_BAD_ARGUMENT;
++      attribs.profile = API_OPENGLES2;
++   } else if (api == MESA_API_OPENGL) {
++      if (!have_profile)
++         profile = MESA_PROFILE_COMPATIBILITY;
++      if (profile == MESA_PROFILE_CORE)
++         attribs.profile = API_OPENGL_CORE;
++      else if (profile == MESA_PROFILE_COMPATIBILITY)
++         attribs.profile = API_OPENGL_COMPAT;
++      else
++         return MESA_STATUS_BAD_ARGUMENT;
++      if (api == MESA_API_OPENGL && !have_profile && major == 2 && minor == 0)
++         major = 1;                      /* default for desktop GL: any version */
++   } else {
++      return MESA_STATUS_BAD_ARGUMENT;
++   }
++   attribs.major = major;
++   attribs.minor = minor;
++   attribs.visual = drawable->visual;
++
++   MesaContext c = CALLOC_STRUCT(MesaContextImpl);
++   if (!c)
++      return MESA_STATUS_NO_MEMORY;
++   if (screen_get() != MESA_STATUS_OK) {
++      FREE(c);
++      return MESA_STATUS_SCREEN_UNAVAILABLE;
++   }
++   enum st_context_error err;
++   c->st = st_api_create_context(fscreen, &attribs, &err, share ? share->st : NULL);
++   if (!c->st) {
++      FREE(c);
++      screen_put();
++      return MESA_STATUS_CONTEXT_FAILED;
++   }
++   c->st->frontend_context = c;
++   *out_context = c;
++   return MESA_STATUS_OK;
++}
++
++MesaStatus
++MesaDestroyContext(MesaContext c)
++{
++   if (!c)
++      return MESA_STATUS_BAD_ARGUMENT;
++   if (c == current) {
++      st_api_make_current(NULL, NULL, NULL);
++      current = NULL;
++   }
++   st_context_flush(c->st, 0, NULL, NULL, NULL);
++   st_destroy_context(c->st);
++   FREE(c);
++   screen_put();
++   return MESA_STATUS_OK;
++}
++
++MesaStatus
++MesaMakeCurrent(MesaContext c, MesaDrawable draw, MesaDrawable read)
++{
++   if (!c)
++      return MesaUnbindCurrent();
++   if (!draw)
++      return MESA_STATUS_BAD_ARGUMENT;
++   if (!read)
++      read = draw;
++   drawable_check_size(draw);
++   if (read != draw)
++      drawable_check_size(read);
++   if (!st_api_make_current(c->st, &draw->base, &read->base))
++      return MESA_STATUS_MAKE_CURRENT_FAILED;
++   c->draw = draw;
++   c->read = read;
++   current = c;
++   return MESA_STATUS_OK;
++}
++
++MesaStatus
++MesaUnbindCurrent(void)
++{
++   if (current) {
++      st_context_flush(current->st, 0, NULL, NULL, NULL);
++      st_api_make_current(NULL, NULL, NULL);
++      current->draw = current->read = NULL;
++      current = NULL;
++   }
++   return MESA_STATUS_OK;
++}
++
++MesaStatus
++MesaSwapBuffers(MesaDrawable d)
++{
++   if (!d)
++      return MESA_STATUS_BAD_ARGUMENT;
++   struct st_context *st = current && current->draw == d ? current->st : NULL;
++   if (st)
++      st_context_flush(st, ST_FLUSH_FRONT | ST_FLUSH_END_OF_FRAME, NULL, NULL, NULL);
++   if (d->visual.buffer_mask & ST_ATTACHMENT_BACK_LEFT_MASK)
++      present(st, d, d->textures[ST_ATTACHMENT_BACK_LEFT]);
++   drawable_check_size(d);
++   return MESA_STATUS_OK;
++}
++
++MesaGLProc
++MesaGetProcAddress(const char *name)
++{
++   if (!name)
++      return NULL;
++   return (MesaGLProc)_mesa_glapi_get_proc_address(name);
++}
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.h b/src/gallium/frontends/amigaos/amigaos_mesa.h
+new file mode 100644
+index 0000000..b0df97e
+--- /dev/null
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.h
+@@ -0,0 +1,30 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * The mesa.library lifecycle calls as plain C functions (the test rig links them
++ * statically; the library's interface methods call them).
++ */
++#ifndef AMIGAOS_MESA_H
++#define AMIGAOS_MESA_H
++
++#include <mesa/mesa_defs.h>
++
++struct Window;
++struct BitMap;
++
++MesaStatus MesaCreateWindowDrawable(struct Window *window, const struct TagItem *tags,
++                                    MesaDrawable *out_drawable);
++MesaStatus MesaCreateBitmapDrawable(struct BitMap *bitmap, const struct TagItem *tags,
++                                    MesaDrawable *out_drawable);
++MesaStatus MesaSetDrawableBitmap(MesaDrawable drawable, struct BitMap *bitmap);
++MesaStatus MesaDestroyDrawable(MesaDrawable drawable);
++MesaStatus MesaCreateContext(MesaDrawable drawable, const struct TagItem *tags,
++                             MesaContext *out_context);
++MesaStatus MesaDestroyContext(MesaContext context);
++MesaStatus MesaMakeCurrent(MesaContext context, MesaDrawable draw, MesaDrawable read);
++MesaStatus MesaUnbindCurrent(void);
++MesaStatus MesaSwapBuffers(MesaDrawable drawable);
++MesaGLProc MesaGetProcAddress(const char *name);
++
++#endif
+diff --git a/src/gallium/frontends/amigaos/meson.build b/src/gallium/frontends/amigaos/meson.build
+new file mode 100644
+index 0000000..025f3ca
+--- /dev/null
++++ b/src/gallium/frontends/amigaos/meson.build
+@@ -0,0 +1,13 @@
++# Copyright 2026
++# SPDX-License-Identifier: MIT
++
++libstamigaos = static_library(
++  'stamigaos',
++  files('amigaos_mesa.c'),
++  include_directories : [
++    inc_include, inc_util, inc_mesa, inc_src, inc_gallium, inc_gallium_aux,
++    inc_gallium_winsys, include_directories('../../../mesa/glapi'),
++  ],
++  dependencies : [idep_mesautil],
++  gnu_symbol_visibility : 'hidden',
++)
+diff --git a/src/gallium/meson.build b/src/gallium/meson.build
+index cfa2a33..fe835b7 100644
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -237,6 +237,10 @@ endif
+ if with_platform_haiku
+   subdir('frontends/hgl')
+ endif
++if host_machine.system() == 'amigaos' and with_gallium_virgl
++  subdir('frontends/amigaos')
++  subdir('targets/amigaos')
++endif
+ if with_gallium_st_d3d10umd
+   subdir('frontends/d3d10umd')
+   subdir('targets/d3d10umd')
+diff --git a/src/gallium/targets/amigaos/meson.build b/src/gallium/targets/amigaos/meson.build
+new file mode 100644
+index 0000000..9e27cda
+--- /dev/null
++++ b/src/gallium/targets/amigaos/meson.build
+@@ -0,0 +1,19 @@
++# Copyright 2026
++# SPDX-License-Identifier: MIT
++#
++# Test rig: GL test programs with Mesa, the AmigaOS frontend and virgl linked in.
++
++amigaos_link_with = [libstamigaos, libglapi, libgallium, libmesa, libgalliumvl_stub]
++
++foreach t : ['vgltri', 'vglread', 'vgltex']
++  executable(
++    t,
++    files(t + '.c'),
++    include_directories : [inc_include, inc_src, inc_gallium_winsys,
++                           include_directories('../../frontends/amigaos')],
++    link_whole : [libglapi_bridge],
++    link_with : amigaos_link_with,
++    link_args : ['-athread=native', '-Wl,-u,pthread_mutexattr_init,-u,pthread_mutexattr_settype,-u,pthread_mutexattr_destroy', '-lpthread', '-lauto'],
++    dependencies : [idep_mesautil, dep_thread, driver_virgl, idep_nir],
++  )
++endforeach
+diff --git a/src/gallium/targets/amigaos/rig_client.h b/src/gallium/targets/amigaos/rig_client.h
+new file mode 100644
+index 0000000..762b034
+--- /dev/null
++++ b/src/gallium/targets/amigaos/rig_client.h
+@@ -0,0 +1,47 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * The test programs build two ways: statically with Mesa linked in (the rig), or as
++ * mesa.library clients (-DMESA_LIBRARY_CLIENT, kas1e's SDK and libGL.a, any C library),
++ * which is how programs for mesa.library are built.
++ */
++#ifndef RIG_CLIENT_H
++#define RIG_CLIENT_H
++
++#ifdef MESA_LIBRARY_CLIENT
++#include <stdio.h>
++#include <stdlib.h>
++#include <proto/exec.h>
++#include <proto/mesa.h>
++#include <inline4/mesa.h>
++
++struct Library *MesaBase;
++struct MesaIFace *IMesa;
++
++static void __attribute__((unused)) rig_close(void)
++{
++   IExec->DropInterface((struct Interface *)IMesa);
++   IExec->CloseLibrary(MesaBase);
++}
++
++static int rig_open(void)
++{
++   MesaBase = IExec->OpenLibrary("mesa.library", 1);
++   IMesa = MesaBase ? (struct MesaIFace *)IExec->GetInterface(MesaBase, "main", 1, NULL) : NULL;
++   if (!IMesa) {
++      printf("cannot open mesa.library\n");
++      return 0;
++   }
++   printf("%s", (const char *)MesaBase->lib_IdString);
++   atexit(rig_close);
++   return 1;
++}
++
++#else
++#include "amigaos_mesa.h"
++static int rig_open(void) { return 1; }
++static void __attribute__((unused)) rig_close(void) { }
++#endif
++
++#endif
+diff --git a/src/gallium/targets/amigaos/vglread.c b/src/gallium/targets/amigaos/vglread.c
+new file mode 100644
+index 0000000..b038e45
+--- /dev/null
++++ b/src/gallium/targets/amigaos/vglread.c
+@@ -0,0 +1,55 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * vglread: clears to known colours and reads pixels back, printing the raw bytes.
++ */
++#include <stdio.h>
++#include <proto/exec.h>
++#include <proto/intuition.h>
++#include <GLES2/gl2.h>
++#include "rig_client.h"
++
++static void dump(const char *what)
++{
++   GLubyte p[16];
++   glReadPixels(0, 0, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
++   printf("%-24s", what);
++   for (int i = 0; i < 16; i++)
++      printf("%02x%s", p[i], (i & 3) == 3 ? " " : "");
++   printf("  err %x\n", glGetError());
++}
++
++int main(void)
++{
++   if (!rig_open())
++      return 20;
++   MesaDrawable d;
++   MesaContext c;
++   struct Window *win = IIntuition->OpenWindowTags(NULL, WA_Title, "vglread",
++      WA_InnerWidth, 64, WA_InnerHeight, 64, WA_DragBar, TRUE, TAG_DONE);
++   if (!win || MesaCreateWindowDrawable(win, NULL, &d) || MesaCreateContext(d, NULL, &c) ||
++       MesaMakeCurrent(c, d, d)) {
++      printf("setup failed\n");
++      return 20;
++   }
++   printf("renderer %s\n", glGetString(GL_RENDERER));
++   GLint f = 0, t = 0;
++   glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &f);
++   glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &t);
++   printf("read format %x type %x\n", f, t);
++   static const float cols[][4] = { {1,0,0,1}, {0,1,0,1}, {0,0,1,1}, {0.25f,0.5f,0.75f,1} };
++   static const char *names[] = { "red", "green", "blue", "64 128 191" };
++   for (int i = 0; i < 4; i++) {
++      glClearColor(cols[i][0], cols[i][1], cols[i][2], cols[i][3]);
++      glClear(GL_COLOR_BUFFER_BIT);
++      dump(names[i]);
++      glFinish();
++      dump("  after glFinish");
++   }
++   MesaUnbindCurrent();
++   MesaDestroyContext(c);
++   MesaDestroyDrawable(d);
++   IIntuition->CloseWindow(win);
++   return 0;
++}
+diff --git a/src/gallium/targets/amigaos/vgltex.c b/src/gallium/targets/amigaos/vgltex.c
+new file mode 100644
+index 0000000..27a7837
+--- /dev/null
++++ b/src/gallium/targets/amigaos/vgltex.c
+@@ -0,0 +1,382 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * vgltex: byte-order checks for resource contents. Each case draws into a 64x64 window and
++ * reads pixels back:
++ *   1 RGBA8 texture (4 coloured quadrants)       5 GLubyte colours from a VBO (u_vbuf)
++ *   2 RGB565 texture                             6 BufferSubData at an odd offset
++ *   3 TexSubImage into part of a texture         7 desktop GL: glBegin/glEnd
++ *   4 GLushort indices in a buffer, GLubyte indices from memory
++ *   8 transform feedback: the GPU writes a buffer, the CPU reads it (MapBufferRange,
++ *     at a word-unaligned offset too)
++ *   9 desktop GL: GL_DOUBLE and GL_SHORT vertex arrays
++ */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <proto/exec.h>
++#include <proto/intuition.h>
++#include <GLES3/gl3.h>
++#include "rig_client.h"
++
++/* desktop GL entry points used by case 7 (Mesa exports them) */
++#define GL_QUADS 0x0007
++extern void glBegin(GLenum mode);
++extern void glEnd(void);
++extern void glColor3f(GLfloat r, GLfloat g, GLfloat b);
++extern void glVertex2f(GLfloat x, GLfloat y);
++extern void glMatrixMode(GLenum mode);
++extern void glLoadIdentity(void);
++#define GL_VERTEX_ARRAY 0x8074
++#define GL_DOUBLE 0x140A
++extern void glEnableClientState(GLenum array);
++extern void glDisableClientState(GLenum array);
++extern void glVertexPointer(GLint size, GLenum type, GLsizei stride, const void *ptr);
++
++static int failures;
++static const int W = 64, H = 64;
++
++static void check(int ok, const char *what)
++{
++   printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
++   if (!ok)
++      failures++;
++}
++
++static int near(int a, int b) { return abs(a - b) <= 10; }
++
++static int px_is(int x, int y, int r, int g, int b, const char *what)
++{
++   GLubyte p[4];
++   glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
++   int ok = near(p[0], r) && near(p[1], g) && near(p[2], b);
++   if (!ok)
++      printf("     %s at %d,%d: got %d %d %d, want %d %d %d\n", what, x, y, p[0], p[1], p[2],
++             r, g, b);
++   return ok;
++}
++
++static GLuint program(const char *vs, const char *fs)
++{
++   GLuint p = glCreateProgram();
++   const char *src[2] = { vs, fs };
++   GLenum type[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
++   for (int i = 0; i < 2; i++) {
++      GLuint s = glCreateShader(type[i]);
++      glShaderSource(s, 1, &src[i], NULL);
++      glCompileShader(s);
++      GLint ok;
++      glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++      if (!ok) {
++         char log[512];
++         glGetShaderInfoLog(s, sizeof(log), NULL, log);
++         printf("shader: %s\n", log);
++      }
++      glAttachShader(p, s);
++   }
++   glBindAttribLocation(p, 0, "pos");
++   glBindAttribLocation(p, 1, "attr");
++   glLinkProgram(p);
++   return p;
++}
++
++static const char *vs_tex =
++   "attribute vec2 pos; attribute vec2 attr; varying vec2 uv;\n"
++   "void main() { uv = attr; gl_Position = vec4(pos, 0.0, 1.0); }\n";
++static const char *fs_tex =
++   "precision mediump float; varying vec2 uv; uniform sampler2D t;\n"
++   "void main() { gl_FragColor = texture2D(t, uv); }\n";
++static const char *vs_col =
++   "attribute vec2 pos; attribute vec4 attr; varying vec4 c;\n"
++   "void main() { c = attr; gl_Position = vec4(pos, 0.0, 1.0); }\n";
++static const char *fs_col =
++   "precision mediump float; varying vec4 c;\n"
++   "void main() { gl_FragColor = c; }\n";
++
++/* full-window quad: pos, uv */
++static const GLfloat quad[] = {
++   -1, -1, 0, 0,   1, -1, 1, 0,   1, 1, 1, 1,   -1, 1, 0, 1,
++};
++
++static void draw_quad_tex(GLuint prog)
++{
++   glUseProgram(prog);
++   glBindBuffer(GL_ARRAY_BUFFER, 0);
++   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, quad);
++   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, quad + 2);
++   glEnableVertexAttribArray(0);
++   glEnableVertexAttribArray(1);
++   glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++}
++
++/* quadrant colours: bottom left red, bottom right green, top left blue, top right white */
++static int quadrants(const char *what)
++{
++   int ok = px_is(16, 16, 255, 0, 0, what) && px_is(48, 16, 0, 255, 0, what) &&
++            px_is(16, 48, 0, 0, 255, what) && px_is(48, 48, 255, 255, 255, what);
++   return ok;
++}
++
++static void test_textures(void)
++{
++   GLuint prog = program(vs_tex, fs_tex), tex;
++   glGenTextures(1, &tex);
++   glBindTexture(GL_TEXTURE_2D, tex);
++   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++
++   /* 1: RGBA8, 2x2 texels, rows bottom up */
++   static const GLubyte rgba[] = { 255,0,0,255,  0,255,0,255,  0,0,255,255,  255,255,255,255 };
++   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
++   glClear(GL_COLOR_BUFFER_BIT);
++   draw_quad_tex(prog);
++   check(quadrants("rgba8"), "1 RGBA8 texture");
++
++   /* 2: RGB565 */
++   static const GLushort rgb565[] = { 0xf800, 0x07e0, 0x001f, 0xffff };
++   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 2, 2, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, rgb565);
++   glClear(GL_COLOR_BUFFER_BIT);
++   draw_quad_tex(prog);
++   check(quadrants("rgb565"), "2 RGB565 texture");
++
++   /* 3: TexSubImage: top right texel becomes yellow, in RGBA8 */
++   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
++   static const GLubyte yellow[] = { 255, 255, 0, 255 };
++   glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, yellow);
++   glClear(GL_COLOR_BUFFER_BIT);
++   draw_quad_tex(prog);
++   check(px_is(48, 48, 255, 255, 0, "subimage") && px_is(16, 16, 255, 0, 0, "subimage"),
++         "3 TexSubImage");
++   glDeleteTextures(1, &tex);
++   glDeleteProgram(prog);
++}
++
++static void test_geometry(void)
++{
++   GLuint prog = program(vs_col, fs_col);
++   glUseProgram(prog);
++
++   /* 4: two quads drawn with indices: left half red, right half green (float colours) */
++   static const GLfloat v[] = {
++      -1,-1, 1,0,0,1,   0,-1, 1,0,0,1,   0,1, 1,0,0,1,  -1,1, 1,0,0,1,
++       0,-1, 0,1,0,1,   1,-1, 0,1,0,1,   1,1, 0,1,0,1,   0,1, 0,1,0,1,
++   };
++   static const GLushort idx16[] = { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
++   static const GLubyte idx8[] = { 4, 5, 6, 4, 6, 7 };
++   GLuint vbo, ibo;
++   glGenBuffers(1, &vbo);
++   glGenBuffers(1, &ibo);
++   glBindBuffer(GL_ARRAY_BUFFER, vbo);
++   glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
++   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 24, (void *)0);
++   glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 24, (void *)8);
++   glEnableVertexAttribArray(0);
++   glEnableVertexAttribArray(1);
++   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
++   glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx16), idx16, GL_STATIC_DRAW);
++   glClear(GL_COLOR_BUFFER_BIT);
++   glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_SHORT, 0);
++   check(px_is(16, 32, 255, 0, 0, "u16") && px_is(48, 32, 0, 255, 0, "u16"),
++         "4a GLushort indices from a buffer");
++   glClear(GL_COLOR_BUFFER_BIT);
++   glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (void *)12);  /* second quad only */
++   check(px_is(16, 32, 0, 0, 0, "u16 offset") && px_is(48, 32, 0, 255, 0, "u16 offset"),
++         "4b GLushort indices at an offset");
++   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
++   glClear(GL_COLOR_BUFFER_BIT);
++   glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_BYTE, idx8);
++   check(px_is(16, 32, 0, 0, 0, "u8") && px_is(48, 32, 0, 255, 0, "u8"),
++         "4c GLubyte indices from memory");
++
++   /* 5: GLubyte colours (normalized) from a VBO: left blue, right yellow */
++   struct { GLfloat x, y; GLubyte c[4]; } vb[] = {
++      { -1,-1, {0,0,255,255} }, { 0,-1, {0,0,255,255} }, { 0,1, {0,0,255,255} },
++      { -1,-1, {0,0,255,255} }, { 0,1, {0,0,255,255} }, { -1,1, {0,0,255,255} },
++      { 0,-1, {255,255,0,255} }, { 1,-1, {255,255,0,255} }, { 1,1, {255,255,0,255} },
++      { 0,-1, {255,255,0,255} }, { 1,1, {255,255,0,255} }, { 0,1, {255,255,0,255} },
++   };
++   glBindBuffer(GL_ARRAY_BUFFER, vbo);
++   glBufferData(GL_ARRAY_BUFFER, sizeof(vb), vb, GL_STATIC_DRAW);
++   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(vb[0]), (void *)0);
++   glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(vb[0]), (void *)8);
++   glClear(GL_COLOR_BUFFER_BIT);
++   glDrawArrays(GL_TRIANGLES, 0, 12);
++   check(px_is(16, 32, 0, 0, 255, "ubyte") && px_is(48, 32, 255, 255, 0, "ubyte"),
++         "5 GLubyte colours from a VBO");
++
++   /* 6: change the right half's colour bytes (odd offset into each vertex) to magenta */
++   for (int i = 6; i < 12; i++) {
++      static const GLubyte magenta[3] = { 255, 0, 255 };
++      glBufferSubData(GL_ARRAY_BUFFER, i * sizeof(vb[0]) + 8, 3, magenta);
++   }
++   glClear(GL_COLOR_BUFFER_BIT);
++   glDrawArrays(GL_TRIANGLES, 0, 12);
++   check(px_is(16, 32, 0, 0, 255, "subdata") && px_is(48, 32, 255, 0, 255, "subdata"),
++         "6 BufferSubData at odd offsets");
++
++   glDeleteBuffers(1, &vbo);
++   glDeleteBuffers(1, &ibo);
++   glDeleteProgram(prog);
++}
++
++static void test_feedback(void)
++{
++   static const char *vs =
++      "#version 300 es\n"
++      "in float x; out vec4 r;\n"
++      "void main() { r = vec4(x, x * 2.0, -x, 1000.0 + x); gl_Position = vec4(0.0); }\n";
++   static const char *fs =
++      "#version 300 es\nprecision mediump float; out vec4 c;\n"
++      "void main() { c = vec4(1.0); }\n";
++   GLuint p = glCreateProgram();
++   const char *src[2] = { vs, fs };
++   GLenum type[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
++   for (int i = 0; i < 2; i++) {
++      GLuint sh = glCreateShader(type[i]);
++      glShaderSource(sh, 1, &src[i], NULL);
++      glCompileShader(sh);
++      glAttachShader(p, sh);
++   }
++   static const char *varyings[] = { "r" };
++   glTransformFeedbackVaryings(p, 1, varyings, GL_INTERLEAVED_ATTRIBS);
++   glBindAttribLocation(p, 0, "x");
++   glLinkProgram(p);
++   GLint linked = 0;
++   glGetProgramiv(p, GL_LINK_STATUS, &linked);
++   if (!linked) {
++      char log[512];
++      glGetProgramInfoLog(p, sizeof(log), NULL, log);
++      printf("     link: %s\n", log);
++   }
++   glUseProgram(p);
++
++   static const GLfloat in[4] = { 1.0f, 2.5f, -3.0f, 4.25f };
++   GLuint vbo, tfb;
++   glGenBuffers(1, &vbo);
++   glGenBuffers(1, &tfb);
++   glBindBuffer(GL_ARRAY_BUFFER, vbo);
++   glBufferData(GL_ARRAY_BUFFER, sizeof(in), in, GL_STATIC_DRAW);
++   glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, 0, 0);
++   glEnableVertexAttribArray(0);
++   glDisableVertexAttribArray(1);
++   glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, tfb);
++   glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 4 * 16, NULL, GL_STATIC_READ);
++   glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, tfb);
++   glEnable(GL_RASTERIZER_DISCARD);
++   glBeginTransformFeedback(GL_POINTS);
++   glDrawArrays(GL_POINTS, 0, 4);
++   glEndTransformFeedback();
++   glDisable(GL_RASTERIZER_DISCARD);
++
++   int ok = linked;
++   const GLfloat *out = glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 4 * 16, GL_MAP_READ_BIT);
++   if (out) {
++      for (int i = 0; i < 4; i++) {
++         GLfloat want[4] = { in[i], in[i] * 2, -in[i], 1000 + in[i] };
++         for (int c = 0; c < 4; c++) {
++            if (out[i * 4 + c] != want[c]) {
++               if (ok)
++                  printf("     feedback[%d][%d] = %g, want %g\n", i, c, out[i * 4 + c], want[c]);
++               ok = 0;
++            }
++         }
++      }
++      glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
++   } else {
++      ok = 0;
++   }
++   check(ok, "8a transform feedback read back by the CPU");
++
++   /* a range starting at byte 6: not word aligned */
++   const GLubyte *b = glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 6, 10, GL_MAP_READ_BIT);
++   GLfloat f;
++   int ok2 = 0;
++   if (b) {
++      memcpy(&f, b + 2, 4);    /* bytes 8..11: element 0, component 2 = -1.0 */
++      ok2 = f == -1.0f;
++      if (!ok2)
++         printf("     unaligned range read %g, want -1\n", f);
++      glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
++   }
++   check(ok2, "8b transform feedback, unaligned map range");
++   glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
++   glDeleteBuffers(1, &vbo);
++   glDeleteBuffers(1, &tfb);
++   glDeleteProgram(p);
++}
++
++static void test_desktop(MesaDrawable d)
++{
++   static const struct TagItem tags[] = {
++      { MESA_CONTEXT_API, MESA_API_OPENGL }, { TAG_DONE, 0 } };
++   MesaContext c;
++   MesaStatus rc = MesaCreateContext(d, tags, &c);
++   check(rc == MESA_STATUS_OK, "7 desktop GL context");
++   if (rc != MESA_STATUS_OK)
++      return;
++   MesaMakeCurrent(c, d, d);
++   printf("     %s\n", glGetString(GL_VERSION));
++   glViewport(0, 0, W, H);
++   glMatrixMode(0x1701 /* GL_PROJECTION */);
++   glLoadIdentity();
++   glClearColor(0, 0, 0, 1);
++   glClear(GL_COLOR_BUFFER_BIT);
++   glBegin(GL_QUADS);
++   glColor3f(1, 0, 0); glVertex2f(-1, -1); glVertex2f(0, -1); glVertex2f(0, 1); glVertex2f(-1, 1);
++   glColor3f(0, 0, 1); glVertex2f(0, -1); glVertex2f(1, -1); glVertex2f(1, 1); glVertex2f(0, 1);
++   glEnd();
++   check(px_is(16, 32, 255, 0, 0, "glBegin") && px_is(48, 32, 0, 0, 255, "glBegin"),
++         "7 glBegin/glEnd quads");
++
++   /* 9: GL_DOUBLE and GL_SHORT vertex arrays (white on the left, then the right) */
++   static const double dv[] = { -1, -1, 0, -1, 0, 1, -1, 1 };
++   static const GLshort sv[] = { 0, -1, 1, -1, 1, 1, 0, 1 };
++   glClear(GL_COLOR_BUFFER_BIT);
++   glColor3f(1, 1, 1);
++   glEnableClientState(GL_VERTEX_ARRAY);
++   glVertexPointer(2, GL_DOUBLE, 0, dv);
++   glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++   check(px_is(16, 32, 255, 255, 255, "double") && px_is(48, 32, 0, 0, 0, "double"),
++         "9a GL_DOUBLE vertex array");
++   glClear(GL_COLOR_BUFFER_BIT);
++   glVertexPointer(2, GL_SHORT, 0, sv);
++   glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++   check(px_is(16, 32, 0, 0, 0, "short") && px_is(48, 32, 255, 255, 255, "short"),
++         "9b GL_SHORT vertex array");
++   glDisableClientState(GL_VERTEX_ARRAY);
++   MesaSwapBuffers(d);
++   MesaUnbindCurrent();
++   MesaDestroyContext(c);
++}
++
++int main(void)
++{
++   if (!rig_open())
++      return 20;
++   MesaDrawable d;
++   MesaContext c;
++   struct Window *win = IIntuition->OpenWindowTags(NULL, WA_Title, "vgltex",
++      WA_InnerWidth, W, WA_InnerHeight, H, WA_Left, 400, WA_Top, 40, WA_DragBar, TRUE,
++      TAG_DONE);
++   if (!win || MesaCreateWindowDrawable(win, NULL, &d) || MesaCreateContext(d, NULL, &c) ||
++       MesaMakeCurrent(c, d, d)) {
++      printf("setup failed\n");
++      return 20;
++   }
++   glViewport(0, 0, W, H);
++   glClearColor(0, 0, 0, 1);
++   test_textures();
++   test_geometry();
++   test_feedback();
++   check(glGetError() == GL_NO_ERROR, "no GL error");
++   MesaSwapBuffers(d);
++   MesaUnbindCurrent();
++   MesaDestroyContext(c);
++   test_desktop(d);
++   MesaDestroyDrawable(d);
++   IIntuition->CloseWindow(win);
++   printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
++   return failures ? 10 : 0;
++}
+diff --git a/src/gallium/targets/amigaos/vgltri.c b/src/gallium/targets/amigaos/vgltri.c
+new file mode 100644
+index 0000000..23c4304
+--- /dev/null
++++ b/src/gallium/targets/amigaos/vgltri.c
+@@ -0,0 +1,214 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * vgltri: first GL test of the AmigaOS frontend over virgl. Opens a window, draws a
++ * triangle with a GLES2 shader from a vertex buffer, checks pixels with glReadPixels and
++ * then presents frames for the frame rate.
++ *
++ *   vgltri [frames]
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#include <proto/exec.h>
++#include <proto/intuition.h>
++#include <proto/dos.h>
++
++#include <GLES2/gl2.h>
++
++#include "rig_client.h"
++
++static int failures;
++
++static void check(int ok, const char *what)
++{
++   printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
++   if (!ok)
++      failures++;
++}
++
++static GLuint shader(GLenum type, const char *src)
++{
++   GLuint s = glCreateShader(type);
++   GLint ok = 0;
++   glShaderSource(s, 1, &src, NULL);
++   glCompileShader(s);
++   glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++   if (!ok) {
++      char log[512];
++      glGetShaderInfoLog(s, sizeof(log), NULL, log);
++      printf("shader error: %s\n", log);
++   }
++   return s;
++}
++
++static const char *vs_src =
++   "attribute vec2 pos;\n"
++   "attribute vec3 col;\n"
++   "uniform float scale;\n"
++   "varying vec3 v_col;\n"
++   "void main() { v_col = col; gl_Position = vec4(pos * scale, 0.0, 1.0); }\n";
++
++static const char *fs_src =
++   "precision mediump float;\n"
++   "varying vec3 v_col;\n"
++   "void main() { gl_FragColor = vec4(v_col, 1.0); }\n";
++
++/* x, y, r, g, b: a triangle covering the lower half with pure colours at the corners */
++static const GLfloat verts[] = {
++   -1.0f, -1.0f, 1.0f, 0.0f, 0.0f,
++    1.0f, -1.0f, 0.0f, 1.0f, 0.0f,
++    0.0f,  1.0f, 0.0f, 0.0f, 1.0f,
++};
++
++static double now(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return ts.tv_sec + ts.tv_nsec / 1e9;
++}
++
++static void px(int x, int y, GLubyte *out)
++{
++   glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
++}
++
++static int near(GLubyte a, int b) { return abs((int)a - b) <= 8; }
++
++int main(int argc, char **argv)
++{
++   if (!rig_open())
++      return 20;
++   int frames = argc > 1 ? atoi(argv[1]) : 300;
++   const int W = 320, H = 240;
++   MesaDrawable d = NULL;
++   MesaContext c = NULL;
++   MesaStatus rc;
++
++   struct Window *win = IIntuition->OpenWindowTags(NULL,
++      WA_Title, "vgltri", WA_InnerWidth, W, WA_InnerHeight, H, WA_Left, 40, WA_Top, 40,
++      WA_DragBar, TRUE, WA_DepthGadget, TRUE, WA_CloseGadget, TRUE, WA_Activate, TRUE,
++      WA_IDCMP, IDCMP_CLOSEWINDOW, TAG_DONE);
++   if (!win) {
++      printf("FAIL: no window\n");
++      return 20;
++   }
++
++   rc = MesaCreateWindowDrawable(win, NULL, &d);
++   check(rc == MESA_STATUS_OK, "MesaCreateWindowDrawable");
++   if (rc != MESA_STATUS_OK) {
++      printf("  status %d\n", rc);
++      goto out;
++   }
++   rc = MesaCreateContext(d, NULL, &c);
++   check(rc == MESA_STATUS_OK, "MesaCreateContext (GLES 2.0)");
++   if (rc != MESA_STATUS_OK) {
++      printf("  status %d\n", rc);
++      goto out;
++   }
++   rc = MesaMakeCurrent(c, d, d);
++   check(rc == MESA_STATUS_OK, "MesaMakeCurrent");
++   if (rc != MESA_STATUS_OK)
++      goto out;
++
++   printf("GL_VENDOR   %s\n", glGetString(GL_VENDOR));
++   printf("GL_RENDERER %s\n", glGetString(GL_RENDERER));
++   printf("GL_VERSION  %s\n", glGetString(GL_VERSION));
++   printf("GLSL        %s\n", glGetString(GL_SHADING_LANGUAGE_VERSION));
++   check(MesaGetProcAddress("glDrawArrays") != NULL, "MesaGetProcAddress(glDrawArrays)");
++
++   GLuint prog = glCreateProgram();
++   glAttachShader(prog, shader(GL_VERTEX_SHADER, vs_src));
++   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs_src));
++   glBindAttribLocation(prog, 0, "pos");
++   glBindAttribLocation(prog, 1, "col");
++   glLinkProgram(prog);
++   GLint linked = 0;
++   glGetProgramiv(prog, GL_LINK_STATUS, &linked);
++   check(linked, "shaders compile and link");
++   glUseProgram(prog);
++   GLint scale = glGetUniformLocation(prog, "scale");
++   glUniform1f(scale, 1.0f);
++
++   GLuint vbo;
++   glGenBuffers(1, &vbo);
++   glBindBuffer(GL_ARRAY_BUFFER, vbo);
++   glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
++   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(GLfloat), (void *)0);
++   glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(GLfloat),
++                         (void *)(2 * sizeof(GLfloat)));
++   glEnableVertexAttribArray(0);
++   glEnableVertexAttribArray(1);
++
++   glViewport(0, 0, W, H);
++   glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
++   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++   glDrawArrays(GL_TRIANGLES, 0, 3);
++   check(glGetError() == GL_NO_ERROR, "no GL error after draw");
++
++   GLubyte p[4];
++   px(2, H - 3, p);
++   printf("     top left %3d %3d %3d %3d\n", p[0], p[1], p[2], p[3]);
++   check(near(p[0], 64) && near(p[1], 128) && near(p[2], 191), "clear colour (top left)");
++   px(3, 1, p);
++   printf("  bottom left %3d %3d %3d\n", p[0], p[1], p[2]);
++   check(p[0] > 230 && p[1] < 25 && p[2] < 25, "red corner (vertex 0)");
++   px(W - 4, 1, p);
++   printf(" bottom right %3d %3d %3d\n", p[0], p[1], p[2]);
++   check(p[1] > 230 && p[0] < 25 && p[2] < 25, "green corner (vertex 1)");
++   px(W / 2, H - 4, p);
++   printf("          top %3d %3d %3d\n", p[0], p[1], p[2]);
++   check(p[2] > 220 && p[0] < 35 && p[1] < 35, "blue tip (vertex 2)");
++   px(W / 2, H / 3, p);
++   printf("       centre %3d %3d %3d\n", p[0], p[1], p[2]);
++   check(p[0] > 40 && p[1] > 40 && p[2] > 40 && p[0] < 140, "centre mixes all three");
++
++   /* whole frame: count the triangle's pixels (not the clear colour) */
++   GLubyte *all = malloc(W * H * 4);
++   glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, all);
++   int inside = 0;
++   for (int i = 0; i < W * H; i++) {
++      GLubyte *q = all + i * 4;
++      if (!(near(q[0], 64) && near(q[1], 128) && near(q[2], 191)))
++         inside++;
++   }
++   free(all);
++   printf("     triangle %d pixels (expected about %d)\n", inside, W * H / 2);
++   check(abs(inside - W * H / 2) < W + H, "triangle covers half the window");
++
++   rc = MesaSwapBuffers(d);
++   check(rc == MESA_STATUS_OK, "MesaSwapBuffers");
++
++   double t0 = now();
++   int n;
++   for (n = 0; n < frames; n++) {
++      float s = 0.5f + 0.5f * (float)((n % 60) / 60.0);
++      glClear(GL_COLOR_BUFFER_BIT);
++      glUniform1f(scale, s);
++      glDrawArrays(GL_TRIANGLES, 0, 3);
++      if (MesaSwapBuffers(d) != MESA_STATUS_OK)
++         break;
++      if (IExec->SetSignal(0, 0) & SIGBREAKF_CTRL_C)
++         break;
++   }
++   double t = now() - t0;
++   if (n)
++      printf("     %d frames in %.2f s: %.1f fps\n", n, t, n / t);
++   check(n == frames, "all frames presented");
++   check(glGetError() == GL_NO_ERROR, "no GL error at the end");
++
++out:
++   if (c) {
++      MesaUnbindCurrent();
++      MesaDestroyContext(c);
++   }
++   if (d)
++      MesaDestroyDrawable(d);
++   IIntuition->CloseWindow(win);
++   printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
++   return failures ? 10 : 0;
++}
+-- 
+2.53.0
+
