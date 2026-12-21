@@ -1,11 +1,11 @@
 @database Vividus-Mesa.guide
-@$VER: Vividus-Mesa.guide 1.0 (14.12.2026)
+@$VER: Vividus-Mesa.guide 1.1 (21.12.2026)
 @author "the Vividus virtualis authors"
 @(c) "MIT licence; Mesa and clib4 under their own licences"
 
 @node Main "Vividus-Mesa"
 
-                            @{b}Vividus-Mesa 1.0@{ub}
+                            @{b}Vividus-Mesa 1.1@{ub}
 
    OpenGL for AmigaOS 4 running in QEMU, drawn by the host computer's
    graphics card: a mesa.library with Mesa's virgl driver, on top of
@@ -80,14 +80,19 @@ Double-click Install and choose "Install". It:
   - checks that vividus.library is there, and that vividustest finds the
     virtio-gpu with 3D;
   - checks for clib4.library 2.5 or newer;
-  - keeps your mesa.library as LIBS:mesa.library.kas1e (once: an existing
-    kept copy is never overwritten);
+  - keeps your mesa.library as LIBS:mesa.library.kas1e, unless it is an
+    earlier Vividus-Mesa build (that one is replaced, not kept). It keeps
+    one only once: an existing kept copy is never overwritten. Its first
+    page says which of these applies to your system;
   - unloads the mesa.library in memory and copies this one to LIBS:;
   - asks whether OpenGL should draw in 32 bits on 16-bit screens
     (MESA_RIG_RGB8, see @{" Settings " link Settings}).
 
 If an older mesa.library was in memory and could not be unloaded, it
 says so: reboot before using OpenGL programs.
+
+With "Log File" chosen in the Installer, the log goes to
+SYS:Vividus-Mesa-install.log (set by the Install icon's LOGFILE tool type).
 
 @endnode
 
@@ -203,9 +208,10 @@ Double-click Install and choose "Go back":
   - If Install kept your earlier mesa.library (LIBS:mesa.library.kas1e),
     it puts that one back as LIBS:mesa.library. If LIBS:mesa.library is
     not Vividus-Mesa's by then, it asks first.
-  - If there was no mesa.library before, it offers to remove Vividus-Mesa's
-    from LIBS:. OpenGL programs then do not start until a mesa.library is
-    installed again.
+  - If no mesa.library was kept (there was none before, or it was an
+    earlier Vividus-Mesa build), it offers to remove Vividus-Mesa's from
+    LIBS:. Then there is no mesa.library at all: OpenGL programs do not
+    start until one is installed again.
 
 It also removes the 32-bit setting (MESA_RIG_RGB8). If this mesa.library
 is still in memory afterwards, reboot before using OpenGL programs.
@@ -242,6 +248,13 @@ mesa.library); Mesa: mesa3d.org
 @node History "History"
 
 @{b}History@{ub}
+
+1.1 (21.12.2026)
+  The installer: its texts say when the mesa.library already in LIBS: is
+  an earlier Vividus-Mesa build, which is replaced and not kept; and its
+  log goes to SYS:Vividus-Mesa-install.log instead of SYS:Libs. The
+  mesa.library is unchanged (1.104). Tested with vividus.library 1.33
+  on QEMU 11.2.
 
 1.0 (14.12.2026)
   The first public release: mesa.library 1.104 (Mesa 26.1.5 with virgl),

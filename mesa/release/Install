@@ -37,14 +37,32 @@
 (set #cur 0)
 (if (exists "LIBS:mesa.library") (set #cur (getversion "LIBS:mesa.library")))
 (set #curviv (and (>= #cur #rigmin) (< #cur #rigmax)))
+(set #curvs (cat (/ #cur 65536) "." (- #cur (* 65536 (/ #cur 65536)))))
+
+; The first page says what Install and Go back really do with the
+; mesa.library that is there now. Only one that is not Vividus-Mesa's is kept; an earlier
+; Vividus-Mesa build is replaced, so Go back then has nothing to put back.
+(set #keeptext
+  (if (= #cur 0)
+    "There is no mesa.library in LIBS: now."
+    (if #curviv
+      (cat "Your current mesa.library (" #curvs ") is an earlier Vividus-Mesa build: it is "
+           "replaced, not kept.")
+      (if (exists #backup)
+        (cat "Your current mesa.library (" #curvs ") is replaced. A kept copy exists already ("
+             #backup ") and stays as it is.")
+        (cat "Your current mesa.library (" #curvs ") is kept as " #backup ".")))))
+(set #backtext
+  (if (exists #backup)
+    (cat "Go back: put the kept mesa.library (" #backup ") back.")
+    (cat "Go back: no other mesa.library is kept now, so Go back can only remove "
+         "Vividus-Mesa's mesa.library, and then there is none.")))
 
 (set #mode
   (askchoice
     (prompt "Vividus-Mesa: OpenGL on the host's graphics card through QEMU's virtio-gpu\n\n"
-            "Install: a mesa.library with Mesa's virgl driver. Your current "
-            "mesa.library is kept as " #backup ".\n\n"
-            "Go back: put the kept mesa.library back, or remove this one if "
-            "there was none before.\n\n"
+            "Install: a mesa.library with Mesa's virgl driver. " #keeptext "\n\n"
+            #backtext "\n\n"
             "This mesa.library works only on QEMU with Vividus: on real hardware, "
             "keep your own.")
     (help @askchoice-help)
@@ -88,10 +106,12 @@
                       "is not Vividus-Mesa's: there is nothing to go back to."))
         )
         (if (= 0 (askbool
-              (prompt "There is no kept mesa.library (" #backup "): this system had "
-                      "none before Vividus-Mesa.\n\n"
-                      "Remove Vividus-Mesa's mesa.library from LIBS:? OpenGL programs "
-                      "then do not start until a mesa.library is installed again.")
+              (prompt "There is no kept mesa.library (" #backup "). Install keeps "
+                      "only a mesa.library that is not Vividus-Mesa's, so there was none "
+                      "before, or it was an earlier Vividus-Mesa build.\n\n"
+                      "Remove Vividus-Mesa's mesa.library from LIBS:? Then there is no "
+                      "mesa.library at all: OpenGL programs do not start until one is "
+                      "installed again.")
               (help @askbool-help)
               (choices "Remove it" "Stop")
               (default 0)))
