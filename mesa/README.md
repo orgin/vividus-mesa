@@ -4,7 +4,8 @@ The Mesa side of the virtio-gpu driver for AmigaOS 4 on QEMU, against **Mesa 26.
 version of `mesa.library` 1.2). It goes with `vividus.library` (in the vividus-virtualis
 repository; its SDK headers are in `../library/include`). The winsys and the patches have run
 inside Mesa 26.1.5 on the guest, in the test setup in `rig/` (Mesa built with them for AmigaOS 4,
-clib4); building them into `mesa.library` is the step only the owner of that tree can do.
+clib4). `rig/` also builds them into the `mesa.library` that Vividus-Mesa releases. Building them
+into kas1e's `mesa.library` is up to its owner.
 
 ## The pieces
 
@@ -33,6 +34,8 @@ a library method here (table in the file header). Differences:
   `winsys_drawable_handle` and calls the library's `PresentToRastPort` (with library 1.3 or newer
   `PresentToRastPortAsync`, which returns once the copy is queued): the host reads the colour
   buffer straight into a bitmap in video memory, which is blitted to the RastPort (no CPU copy).
+  Where vividus.chip shares the board's memory with the host (`blob=true`), the library has the host
+  GPU write the frame into a composited window's off-screen bitmap instead.
   This needs the colour buffer in the RastPort's pixel format; `virgl_amigaos_format_for_pixf()`
   gives it (R5G6B5PC -> B5G6R5_UNORM, B8G8R8A8, A8R8G8B8, R8G8B8A8). Any other format (24-bit,
   and A8B8G8R8, which virglrenderer cannot render to in its core profile context) falls back to
@@ -96,5 +99,5 @@ driver.
   `sdl,gl=on` with a window). The AmigaOS display is the sm501 or vividus.chip's screen.
 - `vividus.library` in LIBS:, `vividustest` to check the device and the library
   (`vividustest caps|clear|tri|tex|stress|present`).
-- Known QEMU trap: a guest-side device reset can deadlock QEMU (all versions up to 11.2-rc1);
-  the library never resets the device, it takes a live one over with a queue reset.
+- Known QEMU trap: a guest-side device reset can deadlock QEMU (seen up to 11.2-rc1; the code in
+  11.2.0 is the same). The library avoids it: it takes a live device over with a queue reset.

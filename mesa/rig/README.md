@@ -9,9 +9,9 @@ frontend, built two ways:
   glmark2, FixedGL and Shadertoy builds, run on virgl unchanged.
 
 It exists to run the winsys and the big-endian patches inside a real Mesa on the guest, with
-real GL programs, so that they are tested before they go into a mesa.library. It is a **test
-build** for test setups, not a release. kas1e's released `mesa.library` has no virgl driver and
-is not compatible with Vividus.
+real GL programs, so that they are tested before they go into a mesa.library. Its `mesa.library` is
+what Vividus-Mesa releases (`Vividus-Mesa.lha`): a **test build**, for QEMU with Vividus only.
+kas1e's released `mesa.library` has no virgl driver and is not compatible with Vividus.
 
 ## What is in it
 
@@ -128,8 +128,10 @@ Profiles come from stack samples of the guest, counters from `MESA_RIG_STATS`.
 
 **Presenting:** each swap copies the frame out of the host GPU into a bitmap in video memory
 (`TRANSFER_FROM_HOST_3D`) and blits it into the window. With vividus.library 1.3 or newer the
-swap returns once that is queued. On vividus.chip's own
-screen the library presents straight into the screen instead.
+swap returns once that is queued. On a vividus.chip screen without compositing (a full-screen
+program's own screen, for example) the library presents straight into the screen instead. In a
+composited window, when vividus.chip shares the board's memory with the host (`blob=true`), the
+host GPU writes the frame into the window's own bitmap, and the compositor draws it.
 
 What is left is mostly outside the library:
 - SDL3's `OS4_Mesa_SwapWindow` calls `glFinish` before `MesaSwapBuffers`, which waits for the
