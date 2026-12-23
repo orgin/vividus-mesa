@@ -1,11 +1,11 @@
 @database Vividus-Mesa.guide
-@$VER: Vividus-Mesa.guide 1.1 (21.12.2026)
+@$VER: Vividus-Mesa.guide 1.2 (24.12.2026)
 @author "the Vividus virtualis authors"
 @(c) "MIT licence; Mesa and clib4 under their own licences"
 
 @node Main "Vividus-Mesa"
 
-                            @{b}Vividus-Mesa 1.1@{ub}
+                            @{b}Vividus-Mesa 1.2@{ub}
 
    OpenGL for AmigaOS 4 running in QEMU, drawn by the host computer's
    graphics card: a mesa.library with Mesa's virgl driver, on top of
@@ -248,6 +248,13 @@ mesa.library); Mesa: mesa3d.org
 @node History "History"
 
 @{b}History@{ub}
+
+1.2 (24.12.2026)
+  mesa.library 1.105: programs that fill a buffer whose size is not a
+  multiple of 4 bytes no longer get a black window. yquake2 with its
+  OpenGL 3.2 renderer was one of them. QEMU printed "IOV data size
+  exceeds resource capacity" and "Illegal command buffer" on the host.
+  Tests/vgltex checks such buffers now. The rest is unchanged.
 
 1.1 (21.12.2026)
   The installer: its texts say when the mesa.library already in LIBS: is

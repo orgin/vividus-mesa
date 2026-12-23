@@ -1,0 +1,38 @@
+From 09c3ac9c988433a4551b32a8061bdcaff5e0e75e Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:16:26 +0100
+Subject: [PATCH 15/15] virgl: big-endian buffers' guest storage in whole 32-bit
+ words
+
+On big-endian CPUs a buffer is created on the host with its width rounded up to 4 bytes, and
+its maps are widened to whole words, but the guest storage behind it kept the exact size. The
+upload of a whole buffer whose size is not a multiple of 4 (for example an odd number of
+16-bit indices) then reached past the end of that storage: virglrenderer refused the transfer
+("IOV data size exceeds resource capacity"), marked the context as failed and ignored every
+later command, so the program's window stayed black.
+
+The storage is now rounded up as well, for new buffers and for reallocated ones.
+---
+ src/gallium/drivers/virgl/virgl_resource.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/gallium/drivers/virgl/virgl_resource.c b/src/gallium/drivers/virgl/virgl_resource.c
+index 137cdf9..2c4c321 100644
+--- a/src/gallium/drivers/virgl/virgl_resource.c
++++ b/src/gallium/drivers/virgl/virgl_resource.c
+@@ -727,6 +727,12 @@ static void virgl_resource_layout(struct pipe_resource *pt,
+       depth = u_minify(depth, 1);
+    }
+ 
++   /* big-endian: a buffer is whole 32-bit words long on the host, and its maps are widened to
++    * whole words (virgl_resource_transfer_map). The guest's storage has to be as long: the host
++    * refuses a transfer that reaches past its end, and the context is lost. */
++   if (UTIL_ARCH_BIG_ENDIAN && pt->target == PIPE_BUFFER)
++      buffer_size = align(buffer_size, 4);
++
+    metadata->plane = plane;
+    metadata->plane_offset = plane_offset;
+    metadata->modifier = modifier;
+-- 
+2.53.0
+

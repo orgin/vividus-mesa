@@ -12,7 +12,7 @@ into kas1e's `mesa.library` is up to its owner.
 | Path | What | State |
 |---|---|---|
 | `src/gallium/winsys/virgl/amigaos/` | The virgl winsys over `vividus.library`: `virgl_amigaos_winsys.c/.h`, `virgl_amigaos_public.h`, a `meson.build` sketch | Runs inside Mesa on the guest: GLES and desktop GL contexts at the level the host's OpenGL allows |
-| `patches/0001..0014` | Big-endian fixes to the virgl gallium driver, and (0007) BGRA vertex arrays through `u_vbuf` (`git am` on the `mesa-26.1.5` tag) | Tested inside Mesa on the guest |
+| `patches/0001..0015` | Big-endian fixes to the virgl gallium driver, and (0007) BGRA vertex arrays through `u_vbuf` (`git am` on the `mesa-26.1.5` tag) | Tested inside Mesa on the guest |
 
 ### Winsys
 
@@ -62,6 +62,7 @@ so the caller can try RadeonSI next.
 | 0012 | The index widening of 0005/0008 maps the primitive-restart index to 0xFFFFFFFF (GLES hosts restart only at the all-ones 32-bit index), and reads an aligned 16-bit index with one word load. New 2026-12-13. |
 | 0013 | Buffers the host reads byte-wise: buffer sampler views and images only in whole-word formats where `st` asks (its own PBO texels), and buffer copies that are not whole words on the CPU (a whole odd-sized buffer with the width rounded up). A program's own 8/16-bit texture or image buffer stays a known limit. New 2026-12-13. |
 | 0014 | Performance: a map with `PIPE_MAP_DISCARD_RANGE` no longer swaps the old contents in first, and `glBufferSubData` of whole words is merged into a queued transfer again. New 2026-12-13. |
+| 0015 | The guest storage of a buffer is rounded up to whole 32-bit words, as the buffer on the host is. Without it the upload of a whole buffer whose size is not a multiple of 4 (an odd number of 16-bit indices, for example) reached past the storage: virglrenderer refused it (`IOV data size exceeds resource capacity`) and ignored the context's later commands, so the window stayed black. New 2026-12-24. |
 
 ## Resource contents (patch 0005)
 
@@ -75,19 +76,20 @@ except while the CPU has a region mapped, when it is in CPU order:
 - Textures swap per texel unit (`virgl_format_swap_unit`, patch 0002): nothing for 8-bit
   channels, 2 bytes for RGB565, 4 for 32-bit packed formats and depth/stencil, and so on.
 - Buffers have no format, so they swap 32-bit words. They are mapped in whole words and
-  created on the host rounded up to 4 bytes; the transfer queue's "extend buffer" shortcut is
-  off. Only vertex formats whose words come out right are reported (32-bit channels or one
-  32-bit packed value), so `u_vbuf` converts the rest (for example `GLubyte` colours), and
-  vertex input alignment is 4 bytes.
+  created on the host rounded up to 4 bytes, and so is the guest storage behind them (0015); the
+  transfer queue's "extend buffer" shortcut is off. Only vertex formats whose words come out
+  right are reported (32-bit channels or one 32-bit packed value), so `u_vbuf` converts the rest
+  (for example `GLubyte` colours), and vertex input alignment is 4 bytes.
 - 8- and 16-bit indices are widened to 32-bit indices in `virgl_draw_vbo` (from the buffer's
   guest copy, undoing the word swap, or from user memory), so the host never reads them.
   Uniform buffers are 32-bit words already.
 
 Tested inside Mesa on the guest: RGBA8 and RGB565 textures and sub-image updates, 16-bit
 indices from buffers (also at offsets), 8-bit indices from memory, 8-bit vertex colours,
-`glBufferSubData` at odd offsets, transform feedback read back by the CPU (also from an
-unaligned offset), `GL_DOUBLE` and `GL_SHORT` client arrays, readback of RGB565 and 32-bit
-colour buffers. Not covered yet: texture buffer objects with 8- or 16-bit formats.
+`glBufferSubData` at odd offsets, whole buffers of 33, 13, 6 and 3 bytes, transform
+feedback read back by the CPU (also from an unaligned offset), `GL_DOUBLE` and `GL_SHORT`
+client arrays, readback of RGB565 and 32-bit colour buffers. Not covered yet: texture buffer
+objects with 8- or 16-bit formats.
 Streaming uploads (`u_upload_mgr`'s write-only maps with explicit flushes) only swap the
 flushed ranges. `mesa.library`'s own
 RadeonSI swapping may suggest a better scheme; this one is self-contained in the virgl

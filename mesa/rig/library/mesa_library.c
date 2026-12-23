@@ -39,8 +39,8 @@ extern glapi_proc _mesa_glapi_get_proc_address(const char *name);
 #define LOCKNAME "mesa.library virgl rig lock"
 #define KEEP_MAGIC 0x4b454550u   /* "KEEP" */
 #define VERSION 1
-#define REVISION 104
-#define VSTRING "mesa.library 1.104 (13.12.2026) virgl test rig\r\n"
+#define REVISION 105
+#define VSTRING "mesa.library 1.105 (24.12.2026) virgl test rig\r\n"
 
 /* Part of the shader disk cache key (virgl_screen.c): shaders cached by another build
  * of the library are never used. */

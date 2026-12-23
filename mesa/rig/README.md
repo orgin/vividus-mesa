@@ -36,6 +36,7 @@ kas1e's released `mesa.library` has no virgl driver and is not compatible with V
 | `patches/0016` | Shader cache (patch 0007): the program's drawer named in full when the cache is made (`PROGDIR:` is each caller's own, while the rig's one screen serves every program), and the size count starts at what is on disk (the size limit never applied across runs) |
 | `patches/0017` | Winsys: the debug log says why resource flags reach the host |
 | `patches/0018` | Winsys: the shared session is marked as the library's own (vividus.library 1.29 reclaims sessions of crashed programs, not this one) |
+| `patches/0019` | `vgltex`: whole buffers of 33, 13, 6 and 3 bytes, filled, drawn from and filled again while in use (11; see `../patches/0015`) |
 | `library/` | The library: `mesa_library.c` (resident, start-up, allocator, lock), `gen_stubs.py` (the interface's 1301 GL methods from `mesa.xml`), `crt/` (constructor list ends), `link_library.sh` |
 | `cross-os4.ini`, `os4compat.h`, `Dockerfile` | Meson cross file, a forced include (`uint`, `ushort`), the build image (walkero's os4-gcc15 plus Python's mako, PyYAML and packaging) |
 
@@ -68,7 +69,7 @@ guest; they need `vividus.library` (the vividus-virtualis repository).
   name; programs call them directly.
 - **Constructors:** `crt/crtbegin.c` and `crt/crtend.c` bracket `.ctors` (the linker script
   puts files named so first and last); `.init_array` runs too.
-- Version 1.104, id string `mesa.library 1.104 (13.12.2026) virgl test rig` (1.104: `../patches/0011..0014`, patches 0017 and 0018, the shared session marked as the library's (vividus.library 1.29 reclaims sessions of crashed programs), and `mesa_enter` takes the calling task from the lock instead of `FindTask`; 1.103: `../patches/0008..0010`, patch 0016, and in `library/mesa_library.c` a task's binding is dropped when the task has ended (a new task at its address got its dead context) and `calloc` checks its multiplication; 1.102: patch 0015, the present cut to the window; 1.101: patch 0014, resized windows; 1.100: patches 0012 and 0013; 1.98: `../patches/0007`, patches 0010 and 0011: desktop GL compatibility contexts at the host's level instead of 3.1; 1.97: patch 0009).
+- Version 1.105, id string `mesa.library 1.105 (24.12.2026) virgl test rig` (1.105: `../patches/0015` and patch 0019, buffers whose size is not a multiple of 4; 1.104: `../patches/0011..0014`, patches 0017 and 0018, the shared session marked as the library's (vividus.library 1.29 reclaims sessions of crashed programs), and `mesa_enter` takes the calling task from the lock instead of `FindTask`; 1.103: `../patches/0008..0010`, patch 0016, and in `library/mesa_library.c` a task's binding is dropped when the task has ended (a new task at its address got its dead context) and `calloc` checks its multiplication; 1.102: patch 0015, the present cut to the window; 1.101: patch 0014, resized windows; 1.100: patches 0012 and 0013; 1.98: `../patches/0007`, patches 0010 and 0011: desktop GL compatibility contexts at the host's level instead of 3.1; 1.97: patch 0009).
   Expunged only when nobody has it open (`Avail FLUSH`), without tearing down Mesa (its memory stays behind);
   the library lock (a system semaphore) and the libraries it opened are freed.
 - Needs `vividus.library` (1.3 or newer for the asynchronous present).
@@ -106,7 +107,9 @@ guest; they need `vividus.library` (the vividus-virtualis repository).
 | `vgltex` | Byte order of resource contents: RGBA8 and RGB565 textures, `glTexSubImage2D`, `GLushort` indices from a buffer (also at an offset), `GLubyte` indices from memory, `GLubyte` colours from a VBO, `glBufferSubData` at odd offsets, and a desktop GL context drawing with `glBegin`/`glEnd` |
 
 `vgltex` also checks (8) transform feedback read back by the CPU, at an unaligned map range
-too, and (9) `GL_DOUBLE` and `GL_SHORT` vertex arrays.
+too, (9) `GL_DOUBLE` and `GL_SHORT` vertex arrays, and (11) whole buffers of 33, 13, 6 and 3 bytes.
+If (11) fails, the host ignores everything the library sends after it: reboot before other GL
+programs.
 
 Beyond these, the rig runs kas1e's builds of glmark2 (including `--validate`), FixedGL and the
 Shadertoy examples unchanged, as `mesa.library` clients.
