@@ -1,0 +1,670 @@
+From 0fe273c3458c1c21e9209166b160fc13b3e4289e Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 20:43:09 +0100
+Subject: [PATCH 20/21] amigaos: a screen, and with it a host context, for each
+ program
+
+All programs that use mesa.library had one screen, so one context on the host.
+When virglrenderer refuses a command, it ignores every later command of that
+context: every running OpenGL program froze and new ones drew wrongly, until
+the last one had ended.
+
+Now each program has its own screen (strictly: each thread that makes a
+drawable), made at its first drawable: the frontend keeps the drawables and
+contexts of each, and a screen goes with the last of them. Contexts that share
+objects are on one screen, so a drawable another thread made moves to the
+screen of the context that draws into it.
+
+A program that ends without destroying its contexts leaves its screen behind.
+From eight screens on, those of ended programs are closed (the library says
+which program is calling, which other processes work with its contexts and
+whether they have all ended: mesa_owner_set, mesa_owner_used,
+mesa_owner_ended), and when the host has no room for another context, those of
+all ended programs. A context or drawable that is not there (any more) gets an
+error instead of freed memory. Statically linked programs have one screen as
+before.
+---
+ src/gallium/frontends/amigaos/amigaos_mesa.c  | 310 +++++++++++++-----
+ src/gallium/frontends/amigaos/amigaos_mesa.h  |  18 +
+ src/gallium/targets/amigaos/vgltex.c          |   2 +-
+ .../virgl/amigaos/virgl_amigaos_winsys.c      |   5 +-
+ src/util/disk_cache_os.c                      |   4 +-
+ 5 files changed, 260 insertions(+), 79 deletions(-)
+
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.c b/src/gallium/frontends/amigaos/amigaos_mesa.c
+index 394b71f..7e0e47e 100644
+--- a/src/gallium/frontends/amigaos/amigaos_mesa.c
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.c
+@@ -10,8 +10,9 @@
+  * pipe_screen::flush_frontbuffer (the winsys copies it into video memory on the host
+  * side and blits it into the window's RastPort).
+  *
+- * This is a test rig: one screen for the process, the current context in a plain
+- * global (one task).
++ * Every program that uses the library has a screen of its own, and with it a session and a
++ * context on the host (struct program below). The current context is a plain global (the
++ * library makes the calling task's context current, one call at a time).
+  */
+ 
+ #include <stdio.h>
+@@ -30,6 +31,7 @@
+ #include "util/u_memory.h"
+ #include "util/u_inlines.h"
+ #include "util/format/u_format.h"
++#include "util/list.h"
+ #include "pipe/p_screen.h"
+ #include "frontend/api.h"
+ #include "state_tracker/st_context.h"
+@@ -131,8 +133,21 @@ rig_stats_frame(void)
+    since = now;
+ }
+ 
++/* A program's screen. When the host refuses one command, virglrenderer ignores every later
++ * command of that context: with one screen for all programs, each of them froze when one had
++ * such a command, until the last one had ended. So each has its own, and only the program
++ * that sent the command stands still, as on Linux, where every process has its own. */
++struct program {
++   struct pipe_frontend_screen base;
++   struct list_head link;
++   struct list_head drawables, contexts;     /* it goes with the last of them */
++   struct mesa_owner owner;
++};
++
+ struct MesaDrawableImpl {
+    struct pipe_frontend_drawable base;
++   struct program *prog;
++   struct list_head link;
+    struct st_visual visual;
+    struct Window *window;
+    struct BitMap *bitmap;          /* bitmap drawables */
+@@ -141,6 +156,7 @@ struct MesaDrawableImpl {
+    unsigned mask;
+    struct pipe_resource *textures[ST_ATTACHMENT_COUNT];
+    struct virgl_amigaos_drawable handle;
++   bool gone;                      /* its program has ended, perhaps the window too */
+    bool cpu_present;               /* presented by a readback and WritePixelArray */
+    /* colour buffer not in the screen's format, which can be rendered to: presenting blits it
+     * on the host into present_tex (screen format), which is then copied as usual */
+@@ -150,14 +166,19 @@ struct MesaDrawableImpl {
+ 
+ struct MesaContextImpl {
+    struct st_context *st;
++   struct program *prog;
++   struct list_head link;
+    MesaDrawable draw, read;
+ };
+ 
+-static struct pipe_frontend_screen *fscreen;
+-static unsigned fscreen_users;
++static struct list_head programs = { &programs, &programs };
+ static uint32_t drawable_id;
+ static MesaContext current;
+ 
++/* Drawable and context requests, and why one is refused, go to the debug buffer (read it
++ * with DumpDebugBuffer): the status codes alone do not say which request failed. */
++#define RIG_LOG(...) IExec->DebugPrintF("[mesa rig] " __VA_ARGS__)
++
+ static int
+ amigaos_get_param(struct pipe_frontend_screen *fs, enum st_manager_param param)
+ {
+@@ -165,44 +186,183 @@ amigaos_get_param(struct pipe_frontend_screen *fs, enum st_manager_param param)
+    return param == ST_MANAGER_BROKEN_INVALIDATE;
+ }
+ 
++/* Ends a program's screen when nothing uses it any more */
++static void
++program_put(struct program *p)
++{
++   if (!list_is_empty(&p->drawables) || !list_is_empty(&p->contexts))
++      return;
++   struct pipe_screen *screen = p->base.screen;
++   list_del(&p->link);
++   st_screen_destroy(&p->base);
++   FREE(p);
++   screen->destroy(screen);
++}
++
++static void
++drawable_free(MesaDrawable d)
++{
++   for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; i++)
++      pipe_resource_reference(&d->textures[i], NULL);
++   pipe_resource_reference(&d->present_tex, NULL);
++   st_api_destroy_drawable(&d->base);
++   list_del(&d->link);
++   FREE(d);
++}
++
++static void
++context_free(MesaContext c)
++{
++   if (c == current) {
++      st_api_make_current(NULL, NULL, NULL);
++      current = NULL;
++   }
++   st_context_flush(c->st, 0, NULL, NULL, NULL);
++   st_destroy_context(c->st);
++   list_del(&c->link);
++   FREE(c);
++}
++
++/* Closes the screens of programs that ended without destroying their contexts and drawables
++ * (a crash, an exit in the middle): AmigaOS frees nothing by itself, and vividus.library has
++ * room for 64 contexts. Only when there are more screens than programs usually run at a time
++ * (a program's end is a conclusion from several signs, see mesa_owner_ended). */
++#define SWEEP_FROM 8
++static bool
++programs_sweep(unsigned from)
++{
++   bool closed = false;
++   if (list_length(&programs) < from)
++      return false;
++   list_for_each_entry_safe(struct program, p, &programs, link) {
++      if (!mesa_owner_ended(&p->owner))
++         continue;
++      RIG_LOG("closing the screen of an ended program (task 0x%08lx)\n",
++              (unsigned long)p->owner.task);
++      list_for_each_entry(struct MesaDrawableImpl, d, &p->drawables, link)
++         d->gone = true;
++      list_for_each_entry_safe(struct MesaContextImpl, c, &p->contexts, link) {
++         mesa_context_forget(c);
++         context_free(c);
++      }
++      list_for_each_entry_safe(struct MesaDrawableImpl, d, &p->drawables, link)
++         drawable_free(d);
++      program_put(p);
++      closed = true;
++   }
++   return closed;
++}
++
++/* The calling program's screen, made at its first drawable */
+ static MesaStatus
+-screen_get(void)
++program_get(struct program **out)
+ {
+-   if (fscreen) {
+-      fscreen_users++;
+-      return MESA_STATUS_OK;
++   struct mesa_owner me;
++   memset(&me, 0, sizeof(me));
++   if (mesa_owner_set)                  /* a statically linked program: one owner */
++      mesa_owner_set(&me);
++   list_for_each_entry(struct program, p, &programs, link) {
++      if (p->owner.task == me.task && p->owner.pid == me.pid && p->owner.opened == me.opened) {
++         *out = p;
++         return MESA_STATUS_OK;
++      }
+    }
++   if (mesa_owner_ended)
++      programs_sweep(SWEEP_FROM);
++
+    struct pipe_screen *screen = virgl_amigaos_screen_create(NULL);
++   if (!screen && mesa_owner_ended && programs_sweep(1))   /* no context or memory left */
++      screen = virgl_amigaos_screen_create(NULL);
+    if (!screen)
+       return MESA_STATUS_SCREEN_UNAVAILABLE;
+-   fscreen = CALLOC_STRUCT(pipe_frontend_screen);
+-   if (!fscreen) {
++   struct program *p = CALLOC_STRUCT(program);
++   if (!p) {
+       screen->destroy(screen);
+       return MESA_STATUS_NO_MEMORY;
+    }
+-   fscreen->screen = screen;
+-   fscreen->get_param = amigaos_get_param;
+-   fscreen_users = 1;
++   p->base.screen = screen;
++   p->base.get_param = amigaos_get_param;
++   p->owner = me;
++   list_inithead(&p->drawables);
++   list_inithead(&p->contexts);
++   list_addtail(&p->link, &programs);
++   RIG_LOG("a screen for task 0x%08lx, %lu in all\n", (unsigned long)me.task,
++           (unsigned long)list_length(&programs));
++   *out = p;
+    return MESA_STATUS_OK;
+ }
+ 
++/* The calling process works with one of the program's contexts. When another thread made it,
++ * the end of that thread alone is not the program's */
+ static void
+-screen_put(void)
++program_used(struct program *p)
+ {
+-   if (!fscreen || --fscreen_users)
++   if (mesa_owner_used)
++      mesa_owner_used(&p->owner, NULL);
++}
++
++/* Contexts and drawables that are there: a program that uses one of its own after the library
++ * closed its screen (programs_sweep) gets an error instead of freed memory, unless a new one
++ * has the old one's address by then */
++static bool
++context_known(MesaContext c)
++{
++   list_for_each_entry(struct program, p, &programs, link) {
++      list_for_each_entry(struct MesaContextImpl, i, &p->contexts, link) {
++         if (i == c)
++            return true;
++      }
++   }
++   return false;
++}
++
++static bool
++drawable_known(MesaDrawable d)
++{
++   list_for_each_entry(struct program, p, &programs, link) {
++      list_for_each_entry(struct MesaDrawableImpl, i, &p->drawables, link) {
++         if (i == d)
++            return true;
++      }
++   }
++   return false;
++}
++
++/* A drawable that a context on another screen draws into. It happens when two threads of a
++ * program have each made a drawable (so they have a screen each) and one draws into the
++ * other's, or their contexts share objects (contexts that share are on one screen). Its
++ * buffers belong to the old screen: they go, and the new ID makes the old screen's contexts
++ * forget it. Two contexts on two screens that both draw into it, in turn, lose what is in it
++ * at every turn. */
++static void
++drawable_move(MesaDrawable d, struct program *p)
++{
++   struct program *old = d->prog;
++   if (old == p)
+       return;
+-   struct pipe_screen *screen = fscreen->screen;
+-   st_screen_destroy(fscreen);
+-   FREE(fscreen);
+-   fscreen = NULL;
+-   screen->destroy(screen);
++   for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; i++)
++      pipe_resource_reference(&d->textures[i], NULL);
++   pipe_resource_reference(&d->present_tex, NULL);
++   d->width = d->height = d->mask = 0;
++   st_api_destroy_drawable(&d->base);
++   d->base.ID = p_atomic_inc_return(&drawable_id);
++   d->base.fscreen = &p->base;
++   d->prog = p;
++   list_del(&d->link);
++   list_addtail(&d->link, &p->drawables);
++   if (mesa_owner_used)
++      mesa_owner_used(&p->owner, &old->owner);
++   program_put(old);
+ }
+ 
+ /* Inner size of the drawable now (the window may have been resized) */
+ static void
+ drawable_size(MesaDrawable d, unsigned *w, unsigned *h)
+ {
+-   if (d->window) {
++   if (d->gone) {                       /* its window or bitmap may be gone too */
++      *w = MAX2(d->width, 1);
++      *h = MAX2(d->height, 1);
++   } else if (d->window) {
+       struct Window *win = d->window;
+       int iw = win->Width - win->BorderLeft - win->BorderRight;
+       int ih = win->Height - win->BorderTop - win->BorderBottom;
+@@ -238,7 +398,7 @@ drawable_check_size(MesaDrawable d)
+ static bool
+ drawable_textures(MesaDrawable d, unsigned width, unsigned height, unsigned mask)
+ {
+-   struct pipe_screen *screen = fscreen->screen;
++   struct pipe_screen *screen = d->prog->base.screen;
+ 
+    if (d->width != width || d->height != height) {
+       for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; i++)
+@@ -305,13 +465,13 @@ amigaos_validate(struct st_context *st, struct pipe_frontend_drawable *drawable,
+ static void
+ present(struct st_context *st, MesaDrawable d, struct pipe_resource *tex)
+ {
+-   if (!tex || !st)
++   if (!tex || !st || d->gone)
+       return;
++   struct pipe_screen *screen = d->prog->base.screen;
+    if (d->bitmap)
+       d->handle.rp = &d->bitmap_rp;
+    if (d->screen_format != PIPE_FORMAT_NONE && tex->format != d->screen_format) {
+       /* convert on the host: blit into a buffer in the screen's format */
+-      struct pipe_screen *screen = fscreen->screen;
+       if (!d->present_tex || d->present_tex->width0 != tex->width0 ||
+           d->present_tex->height0 != tex->height0) {
+          struct pipe_resource templat;
+@@ -356,8 +516,8 @@ present(struct st_context *st, MesaDrawable d, struct pipe_resource *tex)
+          nboxes = 1;
+       }
+    }
+-   fscreen->screen->flush_frontbuffer(fscreen->screen, st->pipe, tex, 0, 0,
+-                                      &d->handle, nboxes, nboxes ? &box : NULL);
++   screen->flush_frontbuffer(screen, st->pipe, tex, 0, 0, &d->handle, nboxes,
++                             nboxes ? &box : NULL);
+ }
+ 
+ static bool
+@@ -398,14 +558,9 @@ next_tag(const struct TagItem **list)
+    return NULL;
+ }
+ 
+-/* Drawable and context requests, and why one is refused, go to the debug buffer (read it
+- * with DumpDebugBuffer): the status codes alone do not say which request failed. */
+-#define RIG_LOG(...) IExec->DebugPrintF("[mesa rig] " __VA_ARGS__)
+-
+ static enum pipe_format
+-pick_format(const enum pipe_format *list, unsigned bind)
++pick_format(struct pipe_screen *screen, const enum pipe_format *list, unsigned bind)
+ {
+-   struct pipe_screen *screen = fscreen->screen;
+    for (; *list != PIPE_FORMAT_NONE; list++) {
+       if (screen->is_format_supported(screen, *list, PIPE_TEXTURE_2D, 0, 0, bind))
+          return *list;
+@@ -417,7 +572,7 @@ pick_format(const enum pipe_format *list, unsigned bind)
+  * of them, the one it has that comes nearest (enough depth and stencil bits count most, then
+  * the fewest bits beyond the request), so that a program still gets a depth buffer. */
+ static enum pipe_format
+-pick_depth_stencil(uint32 depth, uint32 stencil)
++pick_depth_stencil(struct pipe_screen *screen, uint32 depth, uint32 stencil)
+ {
+    static const enum pipe_format ds24s8[] = {
+       PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_S8_UINT_Z24_UNORM,
+@@ -433,14 +588,14 @@ pick_depth_stencil(uint32 depth, uint32 stencil)
+       PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_Z24X8_UNORM, PIPE_FORMAT_X8Z24_UNORM,
+       PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_S8_UINT_Z24_UNORM, PIPE_FORMAT_Z32_FLOAT,
+       PIPE_FORMAT_Z32_UNORM, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_FORMAT_NONE };
+-   struct pipe_screen *screen = fscreen->screen;
+    const enum pipe_format *list = stencil ? ds24s8 : depth <= 16 ? ds16 :
+                                   depth <= 24 ? ds24 : ds32;
+    /* test switch: as if the host had none of the usual formats (MESA_RIG_DSNEAR=1) */
+    char near[4];
+    bool test_near = IDOS->GetVar("MESA_RIG_DSNEAR", near, sizeof(near), GVF_GLOBAL_ONLY) > 0 &&
+                     near[0] == '1';
+-   enum pipe_format f = test_near ? PIPE_FORMAT_NONE : pick_format(list, PIPE_BIND_DEPTH_STENCIL);
++   enum pipe_format f = test_near ? PIPE_FORMAT_NONE :
++                        pick_format(screen, list, PIPE_BIND_DEPTH_STENCIL);
+    if (f != PIPE_FORMAT_NONE)
+       return f;
+ 
+@@ -515,13 +670,15 @@ drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagIt
+    if (IDOS->GetVar("MESA_RIG_RGB8", rgb8, sizeof(rgb8), GVF_GLOBAL_ONLY) > 0 && rgb8[0] == '1')
+       rgb = 8;
+ 
+-   rc = screen_get();
++   struct program *p;
++   rc = program_get(&p);
+    if (rc != MESA_STATUS_OK)
+       return rc;
++   struct pipe_screen *screen = p->base.screen;
+ 
+    MesaDrawable d = CALLOC_STRUCT(MesaDrawableImpl);
+    if (!d) {
+-      screen_put();
++      program_put(p);
+       return MESA_STATUS_NO_MEMORY;
+    }
+    d->window = window;
+@@ -541,34 +698,32 @@ drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagIt
+    if (cf == PIPE_FORMAT_NONE || (alpha && util_format_get_component_bits(
+                                       cf, UTIL_FORMAT_COLORSPACE_RGB, 3) == 0) ||
+        rgb > util_format_get_component_bits(cf, UTIL_FORMAT_COLORSPACE_RGB, 0) ||
+-       !fscreen->screen->is_format_supported(fscreen->screen, cf, PIPE_TEXTURE_2D, 0, 0,
+-                                             PIPE_BIND_RENDER_TARGET)) {
++       !screen->is_format_supported(screen, cf, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_RENDER_TARGET)) {
+       static const enum pipe_format fallback[] = {
+          PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_A8R8G8B8_UNORM,
+          PIPE_FORMAT_NONE };
+-      cf = pick_format(fallback, PIPE_BIND_RENDER_TARGET);
++      cf = pick_format(screen, fallback, PIPE_BIND_RENDER_TARGET);
+       if (cf == PIPE_FORMAT_NONE) {
+          RIG_LOG("drawable refused: the host can render to none of the 32-bit colour formats\n");
+          FREE(d);
+-         screen_put();
++         program_put(p);
+          return MESA_STATUS_UNSUPPORTED;
+       }
+    }
+    enum pipe_format sf = (enum pipe_format)virgl_amigaos_format_for_pixf(pixf);
+    if (sf != PIPE_FORMAT_NONE &&
+-       !fscreen->screen->is_format_supported(fscreen->screen, sf, PIPE_TEXTURE_2D, 0, 0,
+-                                             PIPE_BIND_RENDER_TARGET))
++       !screen->is_format_supported(screen, sf, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_RENDER_TARGET))
+       sf = PIPE_FORMAT_NONE;
+    d->screen_format = sf;
+    d->cpu_present = sf == PIPE_FORMAT_NONE;
+    d->visual.color_format = cf;
+ 
+    if (depth || stencil) {
+-      d->visual.depth_stencil_format = pick_depth_stencil(depth, stencil);
++      d->visual.depth_stencil_format = pick_depth_stencil(screen, depth, stencil);
+       if (d->visual.depth_stencil_format == PIPE_FORMAT_NONE) {
+          RIG_LOG("drawable refused: the host has no depth/stencil format at all\n");
+          FREE(d);
+-         screen_put();
++         program_put(p);
+          return MESA_STATUS_UNSUPPORTED;
+       }
+       d->visual.buffer_mask |= ST_ATTACHMENT_DEPTH_STENCIL_MASK;
+@@ -580,11 +735,13 @@ drawable_create(struct Window *window, struct BitMap *bitmap, const struct TagIt
+            cf == PIPE_FORMAT_NONE ? " (none)" : "", util_format_short_name(sf),
+            util_format_short_name(d->visual.depth_stencil_format));
+    d->base.visual = &d->visual;
+-   d->base.fscreen = fscreen;
++   d->base.fscreen = &p->base;
+    d->base.flush_front = amigaos_flush_front;
+    d->base.validate = amigaos_validate;
+    d->base.ID = p_atomic_inc_return(&drawable_id);
+    p_atomic_set(&d->base.stamp, 1);
++   d->prog = p;
++   list_addtail(&d->link, &p->drawables);
+ 
+    *out = d;
+    return MESA_STATUS_OK;
+@@ -611,7 +768,7 @@ MesaCreateBitmapDrawable(struct BitMap *bitmap, const struct TagItem *tags,
+ MesaStatus
+ MesaSetDrawableBitmap(MesaDrawable d, struct BitMap *bitmap)
+ {
+-   if (!d || !d->bitmap || !bitmap)
++   if (!d || !drawable_known(d) || !d->bitmap || !bitmap)
+       return MESA_STATUS_BAD_ARGUMENT;
+    d->bitmap = bitmap;
+    d->bitmap_rp.BitMap = bitmap;
+@@ -622,17 +779,13 @@ MesaSetDrawableBitmap(MesaDrawable d, struct BitMap *bitmap)
+ MesaStatus
+ MesaDestroyDrawable(MesaDrawable d)
+ {
+-   if (!d)
++   if (!d || !drawable_known(d))
+       return MESA_STATUS_BAD_ARGUMENT;
+    if (current && (current->draw == d || current->read == d))
+       return MESA_STATUS_BUSY;
+-   for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; i++)
+-      pipe_resource_reference(&d->textures[i], NULL);
+-   pipe_resource_reference(&d->present_tex, NULL);
+-   if (fscreen)
+-      st_api_destroy_drawable(&d->base);
+-   FREE(d);
+-   screen_put();
++   struct program *p = d->prog;
++   drawable_free(d);
++   program_put(p);
+    return MESA_STATUS_OK;
+ }
+ 
+@@ -665,6 +818,8 @@ MesaCreateContext(MesaDrawable drawable, const struct TagItem *tags, MesaContext
+    RIG_LOG("context: api %lu profile %lu version %lu.%lu flags 0x%lx%s\n", (unsigned long)api,
+            (unsigned long)profile, (unsigned long)major, (unsigned long)minor, (unsigned long)flags,
+            share ? " shared" : "");
++   if (!drawable_known(drawable) || (share && !context_known(share)))
++      return MESA_STATUS_BAD_ARGUMENT;
+    if (flags) {
+       RIG_LOG("context refused: flags 0x%lx (none supported)\n", (unsigned long)flags);
+       return MESA_STATUS_UNSUPPORTED;
+@@ -703,19 +858,19 @@ MesaCreateContext(MesaDrawable drawable, const struct TagItem *tags, MesaContext
+    MesaContext c = CALLOC_STRUCT(MesaContextImpl);
+    if (!c)
+       return MESA_STATUS_NO_MEMORY;
+-   if (screen_get() != MESA_STATUS_OK) {
+-      FREE(c);
+-      return MESA_STATUS_SCREEN_UNAVAILABLE;
+-   }
++   /* contexts that share objects have to be on one screen */
++   struct program *p = share ? share->prog : drawable->prog;
+    enum st_context_error err;
+-   c->st = st_api_create_context(fscreen, &attribs, &err, share ? share->st : NULL);
++   c->st = st_api_create_context(&p->base, &attribs, &err, share ? share->st : NULL);
+    if (!c->st) {
+       RIG_LOG("context refused by Mesa: error %d (1 no memory, 2 version not available)\n", (int)err);
+       FREE(c);
+-      screen_put();
+       return MESA_STATUS_CONTEXT_FAILED;
+    }
+    c->st->frontend_context = c;
++   c->prog = p;
++   list_addtail(&c->link, &p->contexts);
++   program_used(p);
+    *out_context = c;
+    return MESA_STATUS_OK;
+ }
+@@ -723,16 +878,11 @@ MesaCreateContext(MesaDrawable drawable, const struct TagItem *tags, MesaContext
+ MesaStatus
+ MesaDestroyContext(MesaContext c)
+ {
+-   if (!c)
++   if (!c || !context_known(c))
+       return MESA_STATUS_BAD_ARGUMENT;
+-   if (c == current) {
+-      st_api_make_current(NULL, NULL, NULL);
+-      current = NULL;
+-   }
+-   st_context_flush(c->st, 0, NULL, NULL, NULL);
+-   st_destroy_context(c->st);
+-   FREE(c);
+-   screen_put();
++   struct program *p = c->prog;
++   context_free(c);
++   program_put(p);
+    return MESA_STATUS_OK;
+ }
+ 
+@@ -741,15 +891,27 @@ MesaMakeCurrent(MesaContext c, MesaDrawable draw, MesaDrawable read)
+ {
+    if (!c)
+       return MesaUnbindCurrent();
+-   if (!draw)
+-      return MESA_STATUS_BAD_ARGUMENT;
+    if (!read)
+       read = draw;
++   if (!draw || !context_known(c) || !drawable_known(draw) || !drawable_known(read))
++      return MESA_STATUS_BAD_ARGUMENT;
++   MesaContext before = current;
++   MesaDrawable before_draw = before ? before->draw : NULL;
++   MesaDrawable before_read = before ? before->read : NULL;
++   program_used(c->prog);
++   if (draw->prog != c->prog || read->prog != c->prog) {
++      MesaUnbindCurrent();              /* it may still draw into one of them */
++      drawable_move(draw, c->prog);
++      drawable_move(read, c->prog);
++   }
+    drawable_check_size(draw);
+    if (read != draw)
+       drawable_check_size(read);
+-   if (!st_api_make_current(c->st, &draw->base, &read->base))
++   if (!st_api_make_current(c->st, &draw->base, &read->base)) {
++      if (before && !current)           /* the earlier context stays current */
++         MesaMakeCurrent(before, before_draw, before_read);
+       return MESA_STATUS_MAKE_CURRENT_FAILED;
++   }
+    c->draw = draw;
+    c->read = read;
+    current = c;
+@@ -771,7 +933,7 @@ MesaUnbindCurrent(void)
+ MesaStatus
+ MesaSwapBuffers(MesaDrawable d)
+ {
+-   if (!d)
++   if (!d || !drawable_known(d))
+       return MESA_STATUS_BAD_ARGUMENT;
+    struct st_context *st = current && current->draw == d ? current->st : NULL;
+    if (st)
+diff --git a/src/gallium/frontends/amigaos/amigaos_mesa.h b/src/gallium/frontends/amigaos/amigaos_mesa.h
+index b0df97e..0a11195 100644
+--- a/src/gallium/frontends/amigaos/amigaos_mesa.h
++++ b/src/gallium/frontends/amigaos/amigaos_mesa.h
+@@ -8,11 +8,29 @@
+ #ifndef AMIGAOS_MESA_H
+ #define AMIGAOS_MESA_H
+ 
++#include <stdbool.h>
++
+ #include <mesa/mesa_defs.h>
+ 
+ struct Window;
+ struct BitMap;
+ 
++/* The program a screen belongs to (amigaos_mesa.c, struct program). The library's side of it
++ * (mesa_library.c); absent in the statically linked test programs, which have one screen. */
++struct Task;
++struct mesa_owner {
++   struct Task *task;
++   uint32 pid, parent;           /* DOS process numbers; 0: not a process */
++   uint32 opened;                /* its opening of the library (0: not known) */
++   void *sp_lower;               /* its stack then */
++   uint32 users[8];              /* other processes that worked with its contexts or drawables */
++   bool others;                  /* a plain task did, or more processes than that */
++};
++extern void mesa_owner_set(struct mesa_owner *o) __attribute__((weak));
++extern void mesa_owner_used(struct mesa_owner *o, const struct mesa_owner *by) __attribute__((weak));
++extern bool mesa_owner_ended(const struct mesa_owner *o) __attribute__((weak));
++extern void mesa_context_forget(MesaContext c) __attribute__((weak));
++
+ MesaStatus MesaCreateWindowDrawable(struct Window *window, const struct TagItem *tags,
+                                     MesaDrawable *out_drawable);
+ MesaStatus MesaCreateBitmapDrawable(struct BitMap *bitmap, const struct TagItem *tags,
+diff --git a/src/gallium/targets/amigaos/vgltex.c b/src/gallium/targets/amigaos/vgltex.c
+index 89e4fd8..81814bd 100644
+--- a/src/gallium/targets/amigaos/vgltex.c
++++ b/src/gallium/targets/amigaos/vgltex.c
+@@ -15,7 +15,7 @@
+  *     (multisampling, 10 bits per colour, no usual depth format), Chaos Theory's request,
+  *     and drawing into 16, 24 and 32-bit bitmaps of each pixel format
+  *  11 whole buffers of 33, 13, 6 and 3 bytes (last: when the host refuses one, it ignores
+- *     everything drawn after it, by every program, until the library is loaded again)
++ *     everything this program draws after it)
+  */
+ #include <stdio.h>
+ #include <stdlib.h>
+diff --git a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+index 946930d..09f4ba7 100644
+--- a/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
++++ b/src/gallium/winsys/virgl/amigaos/virgl_amigaos_winsys.c
+@@ -811,8 +811,9 @@ virgl_amigaos_winsys_create(void)
+       goto fail;
+    aws->async_present = aws->lib->lib_Version > 1 ||
+                         (aws->lib->lib_Version == 1 && aws->lib->lib_Revision >= 3);
+-   /* vividus.library 1.29: the session is this library's, for every program that uses it: never
+-    * closed as an ended program's (the library reclaims those when its contexts run out) */
++   /* vividus.library 1.29: the session is this library's: vividus.library does not close it when
++    * the program it belongs to has ended (it does that when its contexts run out). The frontend
++    * does, when it is done with what it still has of that program. */
+    if (aws->lib->lib_Version > 1 || (aws->lib->lib_Version == 1 && aws->lib->lib_Revision >= 29))
+       aws->iface->SetSessionOwner(aws->session, NULL);
+    if (aws->iface->GetParam(aws->session, VGPU_PARAM_3D_FEATURES, &value) != VGPU_OK || !value)
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index b38ba6c..8994f9d 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -956,8 +956,8 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+ #if defined(__amigaos4__)
+    /* No HOME on AmigaOS: by default the cache lives beside the program, as in kas1e's
+     * mesa.library (PROGDIR:mesa_shader_cache). The program's directory is named in full
+-    * here: PROGDIR: is each caller's own, while the cache may be used by other programs
+-    * later (a library that keeps one screen for all of them). */
++    * here: PROGDIR: is each caller's own, while another process of the program (a thread
++    * whose context shares this one's objects) may use the cache too. */
+    if (path == NULL) {
+       char prog[512];
+       const char *base = "PROGDIR:";
+-- 
+2.53.0
+

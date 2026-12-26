@@ -1,0 +1,38 @@
+From eeba4f58507a387f2657057e130b93804394cb5c Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:17:59 +0100
+Subject: [PATCH 21/21] util: the AmigaOS shader cache frees its index
+
+The cache has no writer queue on AmigaOS, and disk_cache_destroy freed the
+rest of the cache only when there was one. So its index in memory (1.3 MB, which
+takes 2 MB) stayed allocated after every screen: 2 MB lost with each OpenGL
+program that ran after the last one had ended.
+---
+ src/util/disk_cache.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index fe4365f..b017a7d 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -337,10 +337,16 @@ disk_cache_destroy(struct disk_cache *cache)
+                 cache->stats.misses);
+    }
+ 
+-   if (cache && util_queue_is_initialized(&cache->cache_queue)) {
++   bool ready = cache && util_queue_is_initialized(&cache->cache_queue);
++   if (ready) {
+       util_queue_finish(&cache->cache_queue);
+       util_queue_destroy(&cache->cache_queue);
++   }
++#if defined(__amigaos4__)
++   ready = cache && cache->index_mmap;   /* no queue here, see disk_cache_init_queue */
++#endif
+ 
++   if (ready) {
+       if (cache->foz_ro_cache)
+          disk_cache_destroy(cache->foz_ro_cache);
+ 
+-- 
+2.53.0
+

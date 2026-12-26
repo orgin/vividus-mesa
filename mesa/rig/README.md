@@ -33,10 +33,12 @@ kas1e's released `mesa.library` has no virgl driver and is not compatible with V
 | `patches/0013` | The library's new names (`vividus.library`, Vividus virtualis) |
 | `patches/0014` | Frontend: a resized window gets textures of its new size (the framebuffer state is made dirty when the size changed, not only the drawable's stamp) |
 | `patches/0015` | Frontend: the present cut to the window's inner size as it is at the present (the frame drawn before a shrink no longer covers the new borders) |
-| `patches/0016` | Shader cache (patch 0007): the program's drawer named in full when the cache is made (`PROGDIR:` is each caller's own, while the rig's one screen serves every program), and the size count starts at what is on disk (the size limit never applied across runs) |
+| `patches/0016` | Shader cache (patch 0007): the program's drawer named in full when the cache is made (`PROGDIR:` is each caller's own, and one screen then served every program), and the size count starts at what is on disk (the size limit never applied across runs) |
 | `patches/0017` | Winsys: the debug log says why resource flags reach the host |
 | `patches/0018` | Winsys: the shared session is marked as the library's own (vividus.library 1.29 reclaims sessions of crashed programs, not this one) |
 | `patches/0019` | `vgltex`: whole buffers of 33, 13, 6 and 3 bytes, filled, drawn from and filled again while in use (11; see `../patches/0015`) |
+| `patches/0020` | Frontend: a screen, and with it a context on the host, for each program (see "Each program on its own") |
+| `patches/0021` | Shader cache (patch 0007): its index in memory is freed with the screen (2 MB stayed behind each time the last GL program ended) |
 | `library/` | The library: `mesa_library.c` (resident, start-up, allocator, lock), `gen_stubs.py` (the interface's 1301 GL methods from `mesa.xml`), `crt/` (constructor list ends), `link_library.sh` |
 | `cross-os4.ini`, `os4compat.h`, `Dockerfile` | Meson cross file, a forced include (`uint`, `ushort`), the build image (walkero's os4-gcc15 plus Python's mako, PyYAML and packaging) |
 
@@ -67,9 +69,23 @@ guest; they need `vividus.library` (the vividus-virtualis repository).
   task's context (from its `MesaMakeCurrent`) is made current again if another task ran last.
 - **`MesaGetProcAddress`** returns the library's raw wrappers (lock, bind, call), sorted by
   name; programs call them directly.
+- **Each program on its own** (1.106): when the host refuses one command, virglrenderer ignores
+  everything the same context sends afterwards. All programs used to share one context, so one
+  refused command froze every running GL program, and new ones drew wrongly until the last had
+  ended. Now the frontend makes a Gallium screen, and with it a context on the host, at a
+  program's first drawable and closes it with its last drawable or context. A program that ends
+  without cleaning up leaves its screen behind; from eight screens on, or when the host has no
+  room for another context, those of ended programs are closed. The library tells who is calling
+  (`mesa_owner_*` in `mesa_library.c`; the commands of a Shell run in one process and are told
+  apart by `cli_Module`). What remains: a program that crashes inside a GL call keeps the
+  library's lock, so every GL program waits; when a program ended without closing the library and
+  the next command in the same Shell is loaded at the same address, the two share a screen;
+  threads that each made a drawable have a screen each, and a drawable that two of them draw
+  into in turn loses its picture at every turn; screens nobody closed stay behind when the
+  library is expunged.
 - **Constructors:** `crt/crtbegin.c` and `crt/crtend.c` bracket `.ctors` (the linker script
   puts files named so first and last); `.init_array` runs too.
-- Version 1.105, id string `mesa.library 1.105 (24.12.2026) virgl test rig` (1.105: `../patches/0015` and patch 0019, buffers whose size is not a multiple of 4; 1.104: `../patches/0011..0014`, patches 0017 and 0018, the shared session marked as the library's (vividus.library 1.29 reclaims sessions of crashed programs), and `mesa_enter` takes the calling task from the lock instead of `FindTask`; 1.103: `../patches/0008..0010`, patch 0016, and in `library/mesa_library.c` a task's binding is dropped when the task has ended (a new task at its address got its dead context) and `calloc` checks its multiplication; 1.102: patch 0015, the present cut to the window; 1.101: patch 0014, resized windows; 1.100: patches 0012 and 0013; 1.98: `../patches/0007`, patches 0010 and 0011: desktop GL compatibility contexts at the host's level instead of 3.1; 1.97: patch 0009).
+- Version 1.106, id string `mesa.library 1.106 (25.12.2026) virgl test rig` (1.106: patches 0020 and 0021, a screen for each program and the cache's index freed; 1.105: `../patches/0015` and patch 0019, buffers whose size is not a multiple of 4; 1.104: `../patches/0011..0014`, patches 0017 and 0018, the shared session marked as the library's (vividus.library 1.29 reclaims sessions of crashed programs), and `mesa_enter` takes the calling task from the lock instead of `FindTask`; 1.103: `../patches/0008..0010`, patch 0016, and in `library/mesa_library.c` a task's binding is dropped when the task has ended (a new task at its address got its dead context) and `calloc` checks its multiplication; 1.102: patch 0015, the present cut to the window; 1.101: patch 0014, resized windows; 1.100: patches 0012 and 0013; 1.98: `../patches/0007`, patches 0010 and 0011: desktop GL compatibility contexts at the host's level instead of 3.1; 1.97: patch 0009).
   Expunged only when nobody has it open (`Avail FLUSH`), without tearing down Mesa (its memory stays behind);
   the library lock (a system semaphore) and the libraries it opened are freed.
 - Needs `vividus.library` (1.3 or newer for the asynchronous present).

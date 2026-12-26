@@ -39,8 +39,8 @@ extern glapi_proc _mesa_glapi_get_proc_address(const char *name);
 #define LOCKNAME "mesa.library virgl rig lock"
 #define KEEP_MAGIC 0x4b454550u   /* "KEEP" */
 #define VERSION 1
-#define REVISION 105
-#define VSTRING "mesa.library 1.105 (24.12.2026) virgl test rig\r\n"
+#define REVISION 106
+#define VSTRING "mesa.library 1.106 (25.12.2026) virgl test rig\r\n"
 
 /* Part of the shader disk cache key (virgl_screen.c): shaders cached by another build
  * of the library are never used. */
@@ -411,10 +411,8 @@ void mesa_enter(void)
    /* the same Task address with another stack: a new task where an ended one was */
    if (me != bound_task || me->tc_SPLower != bound_sp_lower) {
       struct binding *b = binding_of(me);
-      if (b)
-         MesaMakeCurrent(b->ctx, b->draw, b->read);
-      else
-         MesaUnbindCurrent();
+      if (!b || MesaMakeCurrent(b->ctx, b->draw, b->read) != MESA_STATUS_OK)
+         MesaUnbindCurrent();           /* never another task's context */
       bound_task = me;
       bound_sp_lower = me->tc_SPLower;
    }
@@ -425,6 +423,189 @@ void mesa_leave(void)
    if (rig_stats_timing)
       rig_lib_time.us += rig_stats_now_us() - enter_us;
    IExec->ReleaseSemaphore(lock);
+}
+
+/* ---- which program a screen belongs to, and whether it has ended ---- */
+
+/* The processes that have the library open. A Shell runs its commands in its own process, one
+ * after another: the serial tells their openings apart. A program that ended without closing
+ * the library is told from the next one by the Shell's cli_Module, the code it runs (mostly:
+ * a later command can be loaded at the same address). Changed under Forbid. */
+#define MAX_OPENERS 128
+static struct opener {
+   uint32 pid;                  /* 0: free */
+   uint32 count;
+   uint32 serial;               /* counts the openings by programs that had it closed */
+   BPTR module;                 /* the Shell's command; 0: not known */
+} openers[MAX_OPENERS];
+static uint32 opener_serials;
+
+/* The calling process's number; 0 for a plain task */
+static uint32 caller_pid(void)
+{
+   struct Process *me = (struct Process *)IExec->FindTask(NULL);
+   return me->pr_Task.tc_Node.ln_Type == NT_PROCESS ? me->pr_ProcessID : 0;
+}
+
+static struct opener *opener_of(uint32 pid)
+{
+   for (int i = 0; i < MAX_OPENERS; i++) {
+      if (openers[i].pid == pid)
+         return &openers[i];
+   }
+   return NULL;
+}
+
+/* 0: the process does not have the library open (or the table was full) */
+static uint32 opener_serial(uint32 pid)
+{
+   IExec->Forbid();
+   struct opener *o = pid ? opener_of(pid) : NULL;
+   uint32 serial = o ? o->serial : 0;
+   IExec->Permit();
+   return serial;
+}
+
+/* The calling task's bindings go. Without the lock: nobody else uses or changes them, and
+ * while another task is in the library, bound_task is that one (under Forbid) */
+static void unbind_caller(void)
+{
+   struct Task *me = IExec->FindTask(NULL);
+   for (int i = 0; i < MAX_BINDINGS; i++) {
+      if (bindings[i].task == me)
+         bindings[i].task = NULL;
+   }
+   if (bound_task == me)
+      bound_task = NULL;                /* the next caller makes its own context current */
+}
+
+static void opener_add(void)
+{
+   uint32 pid = caller_pid();
+   if (!pid)
+      return;
+   struct CommandLineInterface *cli = IDOS->Cli();
+   BPTR module = cli ? cli->cli_Module : 0;
+   IExec->Forbid();
+   struct opener *o = opener_of(pid);
+   if (o && module && o->module && module != o->module) {
+      o->count = 0;                     /* the Shell's last program left it open */
+      o->serial = ++opener_serials;
+      o->module = module;
+      unbind_caller();
+   }
+   if (!o && (o = opener_of(0))) {
+      o->pid = pid;
+      o->count = 0;
+      o->serial = ++opener_serials;
+      o->module = module;
+   }
+   if (o)
+      o->count++;
+   IExec->Permit();
+}
+
+/* True when the process has it open still, by another opening */
+static bool opener_remove(void)
+{
+   uint32 pid = caller_pid();
+   if (!pid)
+      return false;
+   IExec->Forbid();
+   struct opener *o = opener_of(pid);
+   bool open = o && --o->count != 0;
+   if (o && !open)
+      o->pid = 0;
+   IExec->Permit();
+   return open;
+}
+
+static uint32 pid_hook(struct Hook *h, APTR pid, struct Process *p)
+{
+   (void)h;
+   return p->pr_ProcessID == (uint32)pid;
+}
+
+static bool process_exists(uint32 pid)
+{
+   struct Hook h;
+   memset(&h, 0, sizeof(h));
+   h.h_Entry = (HOOKFUNC)pid_hook;
+   return IDOS->ProcessScan(&h, (CONST_APTR)pid, 0) != 0;
+}
+
+/* The calling program, for its screen (called by the frontend with the lock held) */
+void mesa_owner_set(struct mesa_owner *o)
+{
+   /* first, the entries of processes that ended with the library open */
+   for (int i = 0; i < MAX_OPENERS; i++) {
+      uint32 pid = openers[i].pid;
+      if (pid && !process_exists(pid)) {
+         IExec->Forbid();
+         if (openers[i].pid == pid)
+            openers[i].pid = 0;
+         IExec->Permit();
+      }
+   }
+   memset(o, 0, sizeof(*o));
+   o->task = IExec->FindTask(NULL);
+   o->sp_lower = o->task->tc_SPLower;
+   o->pid = caller_pid();
+   if (o->pid) {
+      o->parent = ((struct Process *)o->task)->pr_ParentID;
+      o->opened = opener_serial(o->pid);
+   }
+}
+
+/* Another process works with the program's contexts or drawables: the calling one, or (by) the
+ * owner of the screen that one of the drawables came from */
+void mesa_owner_used(struct mesa_owner *o, const struct mesa_owner *by)
+{
+   const int n = sizeof(o->users) / sizeof(o->users[0]);
+   uint32 pid = by ? by->pid : caller_pid();
+   if (o->others || (pid && pid == o->pid))
+      return;
+   for (int i = 0; pid && i < n; i++) {
+      if (o->users[i] == pid)
+         return;
+   }
+   for (int i = 0; pid && i < n; i++) {
+      if (!o->users[i] || !process_exists(o->users[i])) {
+         o->users[i] = pid;
+         return;
+      }
+   }
+   o->others = true;
+}
+
+/* True when a screen's program has ended: another program may have the same Task or the same
+ * process (a Shell's), and other processes of the program may still use the contexts its owner
+ * made. When in doubt it has not, and what it left stays, as it always did. */
+bool mesa_owner_ended(const struct mesa_owner *o)
+{
+   if (o->others || !o->pid || opener_serial(o->parent))
+      return false;
+   for (unsigned i = 0; i < sizeof(o->users) / sizeof(o->users[0]); i++) {
+      if (o->users[i] && process_exists(o->users[i]))
+         return false;
+   }
+   if (!process_exists(o->pid))
+      return true;
+   /* A Shell's process goes on. The program in it has closed the library (contexts do not
+    * outlive that) or ended without that (see opener_add), and the process has opened it again
+    * (this call's program) or has another stack than it had then */
+   if (!o->opened || opener_serial(o->pid) == o->opened)
+      return false;
+   return o->task == IExec->FindTask(NULL) || o->task->tc_SPLower != o->sp_lower;
+}
+
+/* A context the frontend destroys by itself */
+void mesa_context_forget(MesaContext c)
+{
+   for (int i = 0; i < MAX_BINDINGS; i++) {
+      if (bindings[i].ctx == c)
+         bindings[i].task = NULL;
+   }
 }
 
 /* ---- lifecycle methods ---- */
@@ -573,6 +754,7 @@ static struct Library *lm_Open(struct LibraryManagerInterface *Self, uint32 vers
 {
    struct Library *lib = Self->Data.LibBase;
    lib->lib_OpenCnt++;
+   opener_add();
    return lib;
 }
 
@@ -580,19 +762,12 @@ static BPTR lm_Close(struct LibraryManagerInterface *Self)
 {
    struct Library *lib = Self->Data.LibBase;
    lib->lib_OpenCnt--;
-   /* The closing task's bindings go (a program that ends without unbinding its context);
-    * only if the lock is free now: Close runs under Forbid (struct binding's stack check
-    * catches the rest). */
-   struct Task *me = IExec->FindTask(NULL);
-   if (lock && IExec->AttemptSemaphore(lock)) {
-      for (int i = 0; i < MAX_BINDINGS; i++) {
-         if (bindings[i].task == me)
-            bindings[i].task = NULL;
-      }
-      if (bound_task == me)
-         bound_task = NULL;             /* the next caller makes its own context current */
-      IExec->ReleaseSemaphore(lock);
-   }
+   if (opener_remove())
+      return 0;                         /* one of several openings: the program goes on */
+   /* a program that ends without unbinding its context */
+   IExec->Forbid();
+   unbind_caller();
+   IExec->Permit();
    return 0;
 }
 
