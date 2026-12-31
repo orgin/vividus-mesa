@@ -32,6 +32,12 @@ It works only on QEMU with Vividus. On a real graphics card, keep kas1e's `mesa.
 **Go back** in the same installer restores the one it kept. `Vividus-Mesa.guide` in the archive has
 the settings, the shader cache, the known limits and troubleshooting.
 
+Two limits to know first: on an 8-bit screen an OpenGL window stays grey (use a 16- or 32-bit
+one), and there is no multisampling.
+
+The `main` branch holds the newest release and takes only fixes and documentation; work for the next
+version goes to `develop`.
+
 ## What is here
 
 - `mesa/src/gallium/winsys/virgl/amigaos/`: the virgl winsys for AmigaOS over vividus.library.
