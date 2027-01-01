@@ -1,11 +1,11 @@
 @database Vividus-Mesa.guide
-@$VER: Vividus-Mesa.guide 1.3 (26.12.2026)
+@$VER: Vividus-Mesa.guide 1.3.1 (02.01.2027)
 @author "the Vividus virtualis authors"
 @(c) "MIT licence; Mesa and clib4 under their own licences"
 
 @node Main "Vividus-Mesa"
 
-                            @{b}Vividus-Mesa 1.3@{ub}
+                           @{b}Vividus-Mesa 1.3.1@{ub}
 
    OpenGL for AmigaOS 4 running in QEMU, drawn by the host computer's
    graphics card: a mesa.library with Mesa's virgl driver, on top of
@@ -253,6 +253,11 @@ mesa.library); Mesa: mesa3d.org
 @node History "History"
 
 @{b}History@{ub}
+
+1.3.1 (02.01.2027)
+  The guide: what you need says that AmigaOS should have its latest
+  updates, and the known limits name the grey OpenGL windows on 8-bit
+  screens. Everything else is as in 1.3: mesa.library 1.106.
 
 1.3 (26.12.2026)
   mesa.library 1.106:
