@@ -13,8 +13,8 @@ driver and is not compatible with it. The pieces here are meant to go into a `me
 ## Installing
 
 You need:
-- AmigaOS 4.1 Final Edition in QEMU with `-device virtio-gpu-gl-pci` and a display with OpenGL (for
-  example `-display sdl,gl=on`);
+- AmigaOS 4.1 Final Edition, with the latest updates from Hyperion installed, in QEMU with
+  `-device virtio-gpu-gl-pci` and a display with OpenGL (for example `-display sdl,gl=on`);
 - Vividus: `Vividus.lha` from
   [vividus-virtualis](https://github.com/orgin/vividus-virtualis/releases). Its `vividus.library` is
   the driver underneath. Its README has the QEMU options;

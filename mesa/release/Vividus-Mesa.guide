@@ -53,7 +53,8 @@ which are meant to go into a mesa.library.
 
 @{b}What you need@{ub}
 
-  - AmigaOS 4.1 Final Edition in QEMU, with the virtio-gpu with 3D:
+  - AmigaOS 4.1 Final Edition, with the latest updates from Hyperion
+    installed, in QEMU, with the virtio-gpu with 3D:
     -device virtio-gpu-gl-pci and a display with OpenGL. Vividus.guide
     ("QEMU's options") has the details: with vividus.chip as the
     graphics card, or with the sm501 as the display and the virtio-gpu
