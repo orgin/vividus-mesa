@@ -32,8 +32,9 @@ It works only on QEMU with Vividus. On a real graphics card, keep kas1e's `mesa.
 **Go back** in the same installer restores the one it kept. `Vividus-Mesa.guide` in the archive has
 the settings, the shader cache, the known limits and troubleshooting.
 
-Two limits to know first: on an 8-bit screen an OpenGL window stays grey (use a 16- or 32-bit
-one), and there is no multisampling.
+Two limits to know first: on an 8-bit screen an OpenGL window needs Vividus 1.4 and shows its
+picture in the screen's 256 colours (with older versions it stays grey; a 16- or 32-bit screen looks
+better), and there is no multisampling.
 
 The `main` branch holds the newest release and takes only fixes and documentation; work for the next
 version goes to `develop`.
