@@ -1,11 +1,11 @@
 @database Vividus-Mesa.guide
-@$VER: Vividus-Mesa.guide 1.3.1 (02.01.2027)
+@$VER: Vividus-Mesa.guide 1.4 (02.01.2027)
 @author "the Vividus virtualis authors"
 @(c) "MIT licence; Mesa and clib4 under their own licences"
 
 @node Main "Vividus-Mesa"
 
-                           @{b}Vividus-Mesa 1.3.1@{ub}
+                            @{b}Vividus-Mesa 1.4@{ub}
 
    OpenGL for AmigaOS 4 running in QEMU, drawn by the host computer's
    graphics card: a mesa.library with Mesa's virgl driver, on top of
@@ -170,8 +170,11 @@ never reuses old entries.
     SDL_GL_MULTISAMPLESAMPLES, for example) gets a window without it.
   - At most 8 bits per colour; a program that asks for more gets 8.
   - On 16-bit screens OpenGL draws in 16 bits unless MESA_RIG_RGB8 is 1.
-  - On 8-bit screens an OpenGL program's window stays grey: the program
-    runs, but its picture is not shown. Use a 16- or 32-bit screen.
+  - On 8-bit screens an OpenGL program's picture is shown in the
+    screen's 256 colours, with a fine dot pattern in between. This needs
+    Vividus 1.4; with older versions the window stays grey. Some programs
+    (the Shadertoy examples) check the screen themselves and give up on
+    8-bit screens. A 16- or 32-bit screen looks better.
   - 24-bit screens: the library draws in 32 bits and converts each frame
     with the CPU. Some programs (the Shadertoy examples, SDL) check the
     screen themselves and give up on 24-bit screens.
@@ -253,6 +256,11 @@ mesa.library); Mesa: mesa3d.org
 @node History "History"
 
 @{b}History@{ub}
+
+1.4 (02.01.2027)
+  The guide: with Vividus 1.4, OpenGL windows on 8-bit screens show their
+  picture (they stayed grey). Everything else is as in 1.3.1:
+  mesa.library 1.106.
 
 1.3.1 (02.01.2027)
   The guide: what you need says that AmigaOS should have its latest
